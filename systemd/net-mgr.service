@@ -3,6 +3,11 @@ Description=net-mgr — network observation broker
 Documentation=https://github.com/kev-cam/net-mgr
 After=network-online.target mariadb.service mysql.service
 Wants=network-online.target
+# Never stop retrying. The default start limit puts the unit in "failed" for
+# good after a burst of quick restarts (e.g. a broken install), and then only
+# a person can bring it back; with no limit it comes back by itself every
+# RestartSec once the cause is fixed.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
