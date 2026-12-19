@@ -18,6 +18,7 @@ use IO::Socket::INET;
 use IO::Socket::IP;     # IPv6-capable listener (control plane); INET kept for dnsmasq event listeners
 use NetMgr::Addr qw(split_hostport join_hostport local_addrs addr_in_prefix);
 use NetMgr::Vlan ();
+use NetMgr::Wg ();
 use NetMgr::Tunnel ();
 use NetMgr::Ddns ();
 use NetMgr::Caps ();
@@ -544,8 +545,10 @@ sub _collect_self_inventory {
     # Ports ride the same blob so one publish carries identity, reachability
     # and services together - a consumer never has to correlate three
     # separately-timed sources to answer "what is here and how do I attach".
+    my @wg = $self->_wg_local_entries;
     return { host => $host, ifaces => \@ifaces,
-             ports => $self->_collect_self_ports };
+             ports => $self->_collect_self_ports,
+             (@wg ? (wg => \@wg) : ()) };
 }
 
 # Write the inventory to the local DB: machines + hostnames + interfaces +
@@ -558,6 +561,7 @@ sub _apply_self_inventory {
     my $db = $self->{db} or return;
     my $host = $inv->{host};
     return unless defined $host && length $host;
+    $self->_wg_apply_entries($inv);
     # One machine row per host, keyed by primary_name (matches the historical
     # convention; the user manages -lx / -air / -vm via /etc/hostname).
     my ($mid) = $db->dbh->selectrow_array(
@@ -790,8 +794,12 @@ sub _attach_ipv6_vlans {
         if    ($type eq 'vlan')   { $self->_attach_vlan_network($name, $e) }
         elsif ($type eq 'he6in4') { $self->_he_net_startup_net($name, $e) }
         elsif ($type eq 'relay')  { $self->_attach_relay_network($name, $e) }
+        elsif ($type eq 'wireguard') { }      # all wireguard VLANs: _wg_sync below
         else { $self->_log("ipv6_vlan '$name': unknown type '$type'") }
     }
+    # A hub needs no config section (its mesh_tunnels row is the opt-in), so
+    # this runs whether or not any section above was type=wireguard.
+    $self->_wg_sync;
 }
 
 # Effective IPv6 networks: the config's [ipv6_vlan "name"] entries, plus the
@@ -827,7 +835,7 @@ sub _ipv6_vlan_networks {
 # name for determinism.
 sub _ipv6_vlan_order {
     my ($self, $nets) = @_;
-    my %pri = (vlan => 0, he6in4 => 1, relay => 2);
+    my %pri = (vlan => 0, he6in4 => 1, relay => 2, wireguard => 3);
     return sort {
         (($pri{ lc($nets->{$a}{type} // 'he6in4') } // 9)
          <=> ($pri{ lc($nets->{$b}{type} // 'he6in4') } // 9)) || $a cmp $b
@@ -1210,6 +1218,164 @@ sub _enable_ipv6_iface {
     my $p = "/proc/sys/net/ipv6/conf/$iface/disable_ipv6";
     return unless -w $p;
     if (open my $fh, '>', $p) { print $fh "0\n"; close $fh; }
+}
+
+# ---- WireGuard VLANs ([ipv6_vlan "<name>"] type = wireguard) -------------
+# See NetMgr::Wg for the model. In short: mesh_tunnels rows of kind wg:<vlan>;
+# the hub row is written by an updater and is the hub's opt-in; a member joins
+# only if its own config has the section. Each node publishes its own key and
+# address through publish_self (the master checks them with accept_entry), and
+# _wg_sync, every 30s, brings the local interface in step with the table.
+
+sub _wg_rows {
+    my ($self) = @_;
+    return [] unless $self->{db};
+    my $all = eval { $self->{db}->list_mesh_tunnels } || [];
+    return [ grep { ($_->{kind} // '') =~ /\Awg:/ } @$all ];
+}
+
+# VLANs this node's config asks to join, name => section.
+sub _wg_joined {
+    my ($self) = @_;
+    require NetMgr::Wg;
+    my $vl = $self->{config}{ipv6_vlan} || {};
+    return map { ($_ => $vl->{$_}) }
+           grep { ref $vl->{$_} eq 'HASH' && lc($vl->{$_}{type} // '') eq 'wireguard'
+                  && NetMgr::Wg::valid_vlan($_) } keys %$vl;
+}
+
+# Log a WireGuard problem once per VLAN until it changes (the tick is 30s).
+sub _wg_warn {
+    my ($self, $vlan, $msg) = @_;
+    return if ($self->{wg_warned}{$vlan} // '') eq $msg;
+    $self->{wg_warned}{$vlan} = $msg;
+    $self->_log("wireguard '$vlan': $msg");
+}
+
+# The rows this node should have in mesh_tunnels: as hub of any VLAN whose
+# hub row names it, and as member of the VLANs its config joins (once the
+# hub row exists). Creates keys on first use.
+sub _wg_local_entries {
+    my ($self, $rows) = @_;
+    require NetMgr::Wg;
+    my $me = $self->{cluster}{self_name};
+    return () unless defined $me && length $me;
+    $rows //= $self->_wg_rows;
+    my %joined = $self->_wg_joined;
+    my @e;
+    for my $r (@$rows) {
+        next unless NetMgr::Wg::is_hub_row($r);
+        my $vlan   = NetMgr::Wg::vlan_of($r->{kind}) or next;
+        my $prefix = $r->{tunnel_prefix};
+        my $is_hub = $r->{owner_node} eq $me;
+        next unless $is_hub || $joined{$vlan};
+        unless (NetMgr::Wg::valid_prefix($prefix)) {
+            $self->_wg_warn($vlan, "hub row has no usable tunnel_prefix");
+            next;
+        }
+        my ($pub, $err) = NetMgr::Wg::keypair($vlan);
+        unless ($pub) { $self->_wg_warn($vlan, $err); next }
+        push @e, $is_hub
+            ? { node => $me, kind => $r->{kind}, role => 'hub', provider_id => $pub,
+                routed_prefix => NetMgr::Wg::hub_addr($prefix) . '/128' }
+            : { node => $me, kind => $r->{kind}, role => 'member', provider_id => $pub,
+                routed_prefix => NetMgr::Wg::member_addr($prefix, $me) . '/128',
+                tunnel_prefix => $prefix };
+    }
+    for my $vlan (sort keys %joined) {
+        next if grep { NetMgr::Wg::is_hub_row($_) && $_->{kind} eq "wg:$vlan" } @$rows;
+        $self->_wg_warn($vlan, "joined in config but there is no hub row (net-tunnel set --kind=wg:$vlan --notes='hub ...')");
+    }
+    return @e;
+}
+
+# Master side of publish_self: store the 'wg' entries that pass accept_entry.
+# Only the master writes, so the rows replicate out from one place.
+sub _wg_apply_entries {
+    my ($self, $inv) = @_;
+    return unless ref $inv->{wg} eq 'ARRAY' && @{ $inv->{wg} };
+    return unless (($self->{cluster_runtime} || {})->{role} // '') eq 'master';
+    require NetMgr::Wg;
+    for my $e (@{ $inv->{wg} }) {
+        my $old = ref $e eq 'HASH'
+            ? eval { $self->{db}->get_mesh_tunnel($e->{node} // '', $e->{kind} // '') } : undef;
+        my ($row, $why) = NetMgr::Wg::accept_entry($e, $old);
+        unless ($row) {
+            $self->_log("wireguard: refused entry from '$inv->{host}': $why");
+            next;
+        }
+        next if $old && grep({ ($old->{$_} // '') eq ($row->{$_} // '') } keys %$row) == keys %$row;
+        eval { $self->_upsert('mesh_tunnels', 'upsert_mesh_tunnel', %$row) };
+        $self->_log($@ ? "wireguard: storing $row->{owner_node} $row->{kind} failed: $@"
+                       : "wireguard: $row->{owner_node} $row->{kind} key "
+                         . substr($row->{provider_id}, 0, 8) . " at $row->{routed_prefix}");
+    }
+}
+
+# Bring this node's WireGuard interfaces in step with mesh_tunnels: the hub
+# carries one peer per member row, a member one peer (the hub) and a route
+# for the prefix. Publishes our own key/address when the table disagrees, and
+# takes down interfaces it set up that no longer have a role.
+sub _wg_sync {
+    my ($self) = @_;
+    return unless $self->{db};
+    require NetMgr::Wg;
+    my $rows   = $self->_wg_rows;
+    my %joined = $self->_wg_joined;
+    return unless @$rows || %joined || %{ $self->{wg_managed} || {} };
+    my $me = $self->{cluster}{self_name} // '';
+    my %by = map { ("$_->{owner_node}\t$_->{kind}" => $_) } @$rows;
+    my @mine = $self->_wg_local_entries($rows);
+
+    my $stale = grep {
+        my $r = $by{"$me\t$_->{kind}"};
+        !$r || ($r->{provider_id} // '') ne $_->{provider_id}
+            || ($r->{routed_prefix} // '') ne $_->{routed_prefix}
+    } @mine;
+    if ($stale && time - ($self->{wg_last_publish} // 0) >= 60) {
+        $self->{wg_last_publish} = time;
+        $self->_register_self_interfaces;      # carries the wg entries
+    }
+
+    my %keep;
+    for my $e (@mine) {
+        my $vlan = NetMgr::Wg::vlan_of($e->{kind});
+        my ($hub) = grep { NetMgr::Wg::is_hub_row($_) && $_->{kind} eq $e->{kind} } @$rows;
+        next unless $hub;
+        my $if = NetMgr::Wg::ifname($vlan);
+        $keep{$if} = 1;          # even if apply fails below: never tear down on a blip
+        my %a = (if => $if, key_path => "$NetMgr::Wg::KEYDIR/wg-$vlan.key");
+        if ($e->{role} eq 'hub') {
+            my @peers = map { { pub => $_->{provider_id}, allowed => [ $_->{routed_prefix} ] } }
+                grep { $_->{kind} eq $e->{kind} && !NetMgr::Wg::is_hub_row($_)
+                       && NetMgr::Wg::valid_pub($_->{provider_id})
+                       && ($_->{routed_prefix} // '') =~ m{/128\z} } @$rows;
+            %a = (%a, addr => NetMgr::Wg::hub_addr($hub->{tunnel_prefix}) . '/64',
+                  listen_port => NetMgr::Wg::hub_port($hub), peers => \@peers);
+        } else {
+            unless (NetMgr::Wg::valid_pub($hub->{provider_id}) && $hub->{server_v4}) {
+                $self->_wg_warn($vlan, "waiting for the hub ($hub->{owner_node}) to publish its key");
+                next;
+            }
+            my $host = $hub->{server_v4} =~ /:/ ? "[$hub->{server_v4}]" : $hub->{server_v4};
+            %a = (%a, addr => $e->{routed_prefix},
+                  peers  => [ { pub => $hub->{provider_id}, allowed => [ $hub->{tunnel_prefix} ],
+                                endpoint => "$host:" . NetMgr::Wg::hub_port($hub),
+                                keepalive => $NetMgr::Wg::KEEPALIVE } ],
+                  routes => [ $hub->{tunnel_prefix} ]);
+        }
+        my @did = eval { NetMgr::Wg::apply(%a) };
+        if ($@) { (my $err = $@) =~ s/\s+\z//; $self->_wg_warn($vlan, $err); next }
+        $self->{wg_managed}{$if} = 1;
+        delete $self->{wg_warned}{$vlan};
+        $self->_log("wireguard '$vlan' ($e->{role} $e->{routed_prefix}): " . join('; ', @did)) if @did;
+    }
+    for my $if (sort keys %{ $self->{wg_managed} || {} }) {
+        next if $keep{$if};
+        my @err = NetMgr::Wg::remove($if);
+        $self->_log("wireguard: removed $if (no longer hub or member)" . (@err ? ": $err[0]" : ''));
+        delete $self->{wg_managed}{$if};
+    }
 }
 
 # Periodic ipv6_vlan keep-up: re-establish any managed IPv6 network that should
@@ -3164,7 +3330,7 @@ sub _check_periodic_triggers {
     # matter what [scheduling] says, and _fire_periodic's branch for it is
     # then dead code. 'uplink' was added to both the config defaults and the
     # dispatch and still never ran, for exactly that reason.
-    for my $name (qw(scan-ap presence discover find-peers import-leases push-dnsmasq ddns he-dns ipv6_vlan netif register-self bitchat-sweep pending-tasks uplink)) {
+    for my $name (qw(scan-ap presence discover find-peers import-leases push-dnsmasq ddns he-dns ipv6_vlan wireguard netif register-self bitchat-sweep pending-tasks uplink)) {
         my $interval = $sched->{$name} // 0;
         # netif: track interface changes (WiFi/USB up/down) and rebind the
         # 'all'/'auto' listeners. Auto-enable at 30s for those specs (an explicit
@@ -3183,6 +3349,10 @@ sub _check_periodic_triggers {
         # nobody drains is worse than no queue - it would collect failures and
         # look like a record of them rather than a plan to fix them.
         $interval ||= 120 if $name eq 'pending-tasks';
+        # wireguard: keep WireGuard VLANs (hub peers, member links) in step with
+        # mesh_tunnels. Always on: a hub has no config to say so, and the tick
+        # is one indexed SELECT that returns at once when there are no wg rows.
+        $interval ||= 30 if $name eq 'wireguard';
         # ipv6_vlan keep-up: re-establish a managed IPv6 net that's down. Auto-
         # enable at 60s when there's one to keep up (the control VLAN has an id,
         # or an he6in4 network is mode=on).
@@ -3280,6 +3450,7 @@ sub _fire_periodic {
     if ($name eq 'he-dns')       { $self->_check_he_dns; return }
     if ($name eq 'uplink')       { $self->_uplink_tick;     return }
     if ($name eq 'ipv6_vlan')    { $self->_check_ipv6_vlans; return }
+    if ($name eq 'wireguard')    { $self->_wg_sync; return }
     if ($name eq 'netif')        { $self->_recheck_listeners; return }
     if ($name eq 'register-self'){ $self->_register_self_interfaces; return }
     my ($bin, @args);
