@@ -96,6 +96,10 @@ is(scalar keys %{ $db->{rows} }, $before, 'only the master stores entries');
 
 # 5. spoof: someone publishes a member entry claiming to be the hub
 $hub->_wg_apply_entries({ host => 'evil', wg => [ { %{ $published{p620a}{wg}[0] }, node => 'nas3' } ] });
+$hub->_wg_apply_entries({ host => 'nas3', wg => [ { %{ $published{p620a}{wg}[0] }, node => 'nas3' } ] });
+is($db->get_mesh_tunnel('nas3', 'wg:podnet')->{notes}, 'hub port=51820', 'hub row not overwritten even when host matches');
+$hub->_wg_apply_entries({ host => 'zmc1', wg => [ { %{ $published{p620a}{wg}[0] }, provider_id => 'A' x 43 . '=' } ] });
+is($db->get_mesh_tunnel('p620a', 'wg:podnet')->{provider_id}, $mr->{provider_id}, 'one node cannot replace another member key');
 is($db->get_mesh_tunnel('nas3', 'wg:podnet')->{notes}, 'hub port=51820', 'hub row not overwritten by a member entry');
 ok(grep(/refused entry from 'evil'/, @{ $hub->{log} }), 'refusal logged');
 

@@ -1297,6 +1297,12 @@ sub _wg_apply_entries {
     return unless (($self->{cluster_runtime} || {})->{role} // '') eq 'master';
     require NetMgr::Wg;
     for my $e (@{ $inv->{wg} }) {
+        # An inventory speaks only for the host that sent it: no entries for
+        # another node, so a member cannot replace someone else's key.
+        if (ref $e ne 'HASH' || ($e->{node} // '') ne $inv->{host}) {
+            $self->_log("wireguard: refused entry from '$inv->{host}': names another node");
+            next;
+        }
         my $old = ref $e eq 'HASH'
             ? eval { $self->{db}->get_mesh_tunnel($e->{node} // '', $e->{kind} // '') } : undef;
         my ($row, $why) = NetMgr::Wg::accept_entry($e, $old);
