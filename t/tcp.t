@@ -33,7 +33,7 @@ diag("daemon will listen on $listen");
 # Cleanup helper
 sub cleanup {
     my $db = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                             db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                             db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
     $db->connect;
     my $dbh = $db->dbh;
     $dbh->do("DELETE FROM events       WHERE mac LIKE ?", undef, "$TEST_PFX%");
@@ -51,8 +51,12 @@ if ($child == 0) {
     # build a minimal config in memory by forging environment
     my $cfg = NetMgr::Config->load('/no/such');
     $cfg->{manager}{listen} = $listen;
+    # A test daemon must not join the mesh: auto-discovery would start a
+    # net-find-peers LAN sweep that outlives the test (and holds prove's
+    # output pipe until it ends - minutes on an empty test database).
+    $cfg->{cluster}{role} = 'excluded';
     my $db = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                             db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                             db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
     $db->connect; $db->bootstrap_schema;
     my $mgr = NetMgr::Manager->new(config => $cfg, db => $db, log_fh => undef);
     $mgr->run;

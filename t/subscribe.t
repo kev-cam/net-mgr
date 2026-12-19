@@ -19,7 +19,7 @@ my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 my $cfg = NetMgr::Config->load('/no/such');
 my $db  = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                          db => 'netmgr',
+                          db => $NetMgrTest::DB,
                           schema_dir => "$FindBin::Bin/../sql");
 $db->connect; $db->bootstrap_schema;
 

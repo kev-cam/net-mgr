@@ -18,7 +18,7 @@ my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 my $cfg = NetMgr::Config->load('/no/such');
 my $db  = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                          db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                          db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
 $db->connect; $db->bootstrap_schema;
 
 my $CIDR = '198.51.100.0/24';     # TEST-NET-2, won't collide with real data
@@ -89,7 +89,7 @@ like(last_reply($agent), qr/^ERR.*bad ip/, 'bad ip rejected');
 
 # range via OBSERVE
 feed($agent, "OBSERVE kind=dhcp_range subnet_cidr=$CIDR "
-           . "start_ip=198.51.100.60 end_ip=198.51.100.80 zone=z2");
+           . "start_ip=198.51.100.60 end_ip=198.51.100.80 zone=tst");   # same zone: one zone per subnet since 38e6766
 like(last_reply($agent), qr/^OK/, 'agent add range ok');
 is(scalar(@{ $db->get_dhcp_ranges($CIDR) }), 2, 'two ranges now');
 

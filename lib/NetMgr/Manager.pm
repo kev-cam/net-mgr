@@ -8167,7 +8167,7 @@ sub _forward_method {
 
     # Allow explicit pin via [forward] method = iptables|socat in the
     # daemon config. Otherwise probe.
-    my $cfg_method = eval { $self->{cfg}{forward}{method} } // 'auto';
+    my $cfg_method = eval { $self->{config}{forward}{method} } // 'auto';
     if ($cfg_method eq 'iptables' || $cfg_method eq 'socat') {
         $self->_log("forward backend pinned to '$cfg_method' by config");
         return $self->{_fwd_method_cache} = $cfg_method;

@@ -22,7 +22,7 @@ my $mycnf = NetMgrTest::db_defaults_or_skip();
 my $db = NetMgr::DB->new(
     defaults_file => $mycnf,
     section       => 'net-mgr',
-    db            => 'netmgr',
+    db            => $NetMgrTest::DB,
     schema_dir    => "$FindBin::Bin/../sql",
 );
 $db->connect;
@@ -124,11 +124,11 @@ cleanup();
                                  source => 'somehost:arp');
     is($r1->{op}, 'insert', 'arp insert');
 
-    # Higher-priority dhcp.master claim from a different mac at same ip.
+    # Higher-priority DHCP-lease claim (dhcp.master no longer outranks arp, 10c306e) from a different mac at same ip.
     my $r2 = $db->upsert_address(mac => "${TEST_MAC_PREFIX}cf:02",
                                  family => 'v4', addr => '203.0.113.50',
-                                 source => 'kc-qernel:dhcp.master');
-    is($r2->{op}, 'insert', 'dhcp.master insert at conflicting ip');
+                                 source => 'kc-qernel:DHCP');
+    is($r2->{op}, 'insert', 'DHCP lease insert at conflicting ip');
     is_deeply($r2->{superseded}, ["${TEST_MAC_PREFIX}cf:01"],
               'lower-priority arp row marked as superseded');
 

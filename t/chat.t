@@ -19,7 +19,7 @@ my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 my $cfg = NetMgr::Config->load('/no/such');
 my $db  = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                          db => 'netmgr',
+                          db => $NetMgrTest::DB,
                           schema_dir => "$FindBin::Bin/../sql");
 $db->connect; $db->bootstrap_schema;
 
@@ -135,7 +135,8 @@ sub last_reply { (grep { /^(OK|ERR|READY)\b/ } lines($_[0]))[-1] // '' }
 {
     feed($owner, "CHAT_OPEN name=${PFX}list mode=list");
     feed($member, "CHAT_JOIN session=${PFX}list");
-    like(last_reply($member), qr/^ERR.*allow-list/, 'list join blocked');
+    like(last_reply($member), qr/^OK.*state=requested/,
+         'list join not admitted: recorded as a request (cc64ec0)');
 
     feed($owner, "CHAT_ALLOW session=${PFX}list principal=member\@unit");
     like(last_reply($owner), qr/^OK/, 'owner allows member');

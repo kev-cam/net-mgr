@@ -26,7 +26,7 @@ my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 # Use a throwaway "server" DB just to run the CREATE DATABASE statement.
 my $src = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                          db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                          db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
 eval { $src->connect };
 plan skip_all => "can't connect to netmgr (this is a bootstrap probe)" if $@;
 

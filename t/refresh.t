@@ -46,7 +46,7 @@ is(NetMgr::Relay::_subnet_like_prefix('junk'),          undef,        'junk reje
 
 # ---- source DB: seed two subnets -------------------------------------
 my $src = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                          db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                          db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
 $src->connect; $src->bootstrap_schema;
 
 # Scratch destination DB (create-or-skip: the [net-mgr] account may not
@@ -96,8 +96,9 @@ die "fork: $!" unless defined $child;
 if ($child == 0) {
     my $cfg = NetMgr::Config->load('/no/such');
     $cfg->{manager}{listen} = $listen;
+    $cfg->{cluster}{role}    = 'excluded';   # no mesh, no LAN sweep (see t/tcp.t)
     my $db = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',
-                             db => 'netmgr', schema_dir => "$FindBin::Bin/../sql");
+                             db => $NetMgrTest::DB, schema_dir => "$FindBin::Bin/../sql");
     $db->connect; $db->bootstrap_schema;
     my $mgr = NetMgr::Manager->new(config => $cfg, db => $db, log_fh => undef);
     $mgr->run;
