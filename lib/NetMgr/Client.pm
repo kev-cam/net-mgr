@@ -718,8 +718,11 @@ sub _default_key_id {
 }
 
 sub _default_key_file {
+    # A daemon under systemd has no HOME: use the account's home directory.
+    my $home = $ENV{HOME} // (getpwuid($<))[7];
+    return undef unless defined $home && length $home;
     for my $f ("ssh/id_ed25519", "ssh/id_rsa", "ssh/id_ecdsa") {
-        my $p = "$ENV{HOME}/.$f";
+        my $p = "$home/.$f";
         return $p if -r $p;
     }
     return undef;
