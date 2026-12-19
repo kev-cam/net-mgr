@@ -20,10 +20,9 @@ use NetMgr::DB;
 
 my $SCRATCH = 'netmgr_wan_schema_t';
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 # Use a throwaway "server" DB just to run the CREATE DATABASE statement.
 my $src = NetMgr::DB->new(defaults_file => $mycnf, section => 'net-mgr',

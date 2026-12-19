@@ -25,10 +25,9 @@ my $IN      = '192.0.2';              # TEST-NET-1: the subnet we refresh
 my $OUT     = '203.0.113';            # TEST-NET-3: must NOT be pulled
 my $SCRATCH = 'netmgr_refresh_t';     # destination ("local") DB
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 # ---- _subnet_like_prefix unit checks ---------------------------------
 is(NetMgr::Relay::_subnet_like_prefix('192.0.2.0/24'),  '192.0.2.%',  '/24 prefix');

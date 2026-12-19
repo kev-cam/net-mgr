@@ -15,10 +15,9 @@ use NetMgr::DB;
 
 my $TEST_MAC_PREFIX = 'fe:ed:fa:ce:';
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 my $db = NetMgr::DB->new(
     defaults_file => $mycnf,

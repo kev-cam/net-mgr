@@ -69,6 +69,27 @@ sub bootstrap_schema {
     my ($self) = @_;
     my $cur = $self->current_schema_version;
     return $cur if $cur >= $SCHEMA_VERSION;
+    # Only one process may load or migrate at a time. On a fresh install the
+    # daemon (restarting every few seconds until root.conf exists) and
+    # net-mgr-setup both reach here together; two loaders of schema.sql trip
+    # over each other's ALTER TABLEs ("Duplicate column"). The named lock is
+    # per server and is released if the connection dies.
+    my ($got) = $self->{dbh}->selectrow_array(
+        "SELECT GET_LOCK(CONCAT(DATABASE(), '.net-mgr-schema'), 300)");
+    croak "schema bootstrap: timed out waiting for another process to finish"
+        unless $got;
+    my $v = eval { $self->_bootstrap_schema_locked };
+    my $err = $@;
+    $self->{dbh}->do("SELECT RELEASE_LOCK(CONCAT(DATABASE(), '.net-mgr-schema'))");
+    die $err if $err;
+    return $v;
+}
+
+sub _bootstrap_schema_locked {
+    my ($self) = @_;
+    # Re-read under the lock: whoever held it may have done the work.
+    my $cur = $self->current_schema_version;
+    return $cur if $cur >= $SCHEMA_VERSION;
 
     if ($cur == 0) {
         # Fresh install — load schema.sql wholesale.
@@ -84,9 +105,26 @@ sub bootstrap_schema {
         for my $s (@stmts) {
             $s =~ s/^\s+|\s+$//g;
             next if $s eq '';
-            $self->{dbh}->do($s);
+            # schema.sql carries some ALTERs for columns its own CREATE TABLEs
+            # already have (chat_members.request_pubkey): skip those as the
+            # migrations do, or a fresh install dies halfway with the version
+            # already recorded, and the rest of the file never runs.
+            if ($s =~ /\AALTER\s+TABLE\b/i) { $self->_alter_idempotent($s) }
+            else                             { $self->{dbh}->do($s) }
         }
-        return $self->current_schema_version;
+        # schema.sql is not complete: it skips some versions (23, 26, 31-33
+        # as of v42; two of those create tables) and stops short of
+        # $SCHEMA_VERSION. Run every migration it did not record - they are
+        # idempotent - then fall through to the ones above its last version.
+        $cur = $self->current_schema_version;
+        my %have = map { $_ => 1 } @{ $self->{dbh}->selectcol_arrayref(
+            "SELECT version FROM schema_version") || [] };
+        for my $v (2 .. $cur) {
+            next if $have{$v};
+            $self->_apply_migration($v);
+            $self->{dbh}->do("INSERT IGNORE INTO schema_version (version) VALUES (?)",
+                             undef, $v);
+        }
     }
 
     # Incremental migrations from $cur to $SCHEMA_VERSION.

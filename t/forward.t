@@ -18,10 +18,9 @@ use NetMgr::DB;
 use NetMgr::Manager;
 use NetMgr::Client;
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 plan skip_all => "no socat in PATH" unless _have_cmd('socat');
 
 # Stand up a tiny TCP echo server we can forward to.

@@ -310,6 +310,12 @@ install: .version
 	  echo "  etc/config.sample → $(DESTDIR)$(SYSCONFDIR)/net-mgr/config"; \
 	  $(INSTALL) -m 644 etc/config.sample \
 	             $(DESTDIR)$(SYSCONFDIR)/net-mgr/config; \
+	  if [ -e .git ]; then \
+	    repo="$${PWD:-$(CURDIR)}"; \
+	    echo "  [manager] repo = $$repo (self_update pulls this checkout)"; \
+	    sed -i "/^\[manager\]/a repo = $$repo" \
+	        $(DESTDIR)$(SYSCONFDIR)/net-mgr/config; \
+	  fi; \
 	else \
 	  echo "  skip $(DESTDIR)$(SYSCONFDIR)/net-mgr/config (already exists)"; \
 	fi

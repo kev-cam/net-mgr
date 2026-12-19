@@ -24,10 +24,9 @@ use NetMgr::DB;
 use NetMgr::Manager;
 use NetMgr::Client;
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 plan skip_all => "no ssh-keygen in PATH" unless _have_cmd('ssh-keygen');
 plan skip_all => "no ssh key in ~/.ssh"
     unless -r "$ENV{HOME}/.ssh/id_rsa" || -r "$ENV{HOME}/.ssh/id_ed25519";

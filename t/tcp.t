@@ -18,10 +18,9 @@ use NetMgr::Protocol qw(parse_line);
 
 my $TEST_PFX = 'fe:ed:fa:ce:';
 
-my $mycnf = (-r "$ENV{HOME}/.my.cnf") ? "$ENV{HOME}/.my.cnf"
-          : (-r '/root/.my.cnf')      ? '/root/.my.cnf'
-          : undef;
-plan skip_all => "no readable .my.cnf with [net-mgr] section" unless $mycnf;
+use lib "$FindBin::Bin/lib";
+use NetMgrTest;
+my $mycnf = NetMgrTest::db_defaults_or_skip();
 
 # Pick a free port
 my $port_sock = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
@@ -70,6 +69,7 @@ for (1..50) {
 ok($cli, 'daemon accepted TCP connection');
 
 END {
+    return unless defined $mycnf;       # skipped before any setup: nothing to undo
     if (defined $child && $child > 0) {
         kill 'TERM', $child;
         waitpid($child, 0);
