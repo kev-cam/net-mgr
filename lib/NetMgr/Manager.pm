@@ -2953,7 +2953,7 @@ sub _peer_may_forward {
     return 0 unless $h =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
     my $peer = ($1 << 24) | ($2 << 16) | ($3 << 8) | $4;
     my $cidrs = $self->{_fwd_allow_cidrs} //= _parse_cidrs(
-        eval { $self->{cfg}{forward}{allow_peers} } // ''
+        eval { $self->{config}{forward}{allow_peers} } // ''
     );
     for my $c (@$cidrs) {
         return 1 if ($peer & $c->[1]) == $c->[0];
