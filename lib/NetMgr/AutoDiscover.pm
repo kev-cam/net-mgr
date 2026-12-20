@@ -71,8 +71,13 @@ sub discover {
     # 2. Candidate peers from local peers table (carry cluster_member if
     # find-peers stored one — that bypasses the machines/hostnames join + PTR
     # fallback, which often fail on a fresh follower whose DB is empty).
+    # Newest first: a member keeps one row per address it was ever seen on,
+    # and the first row per name sets the mesh dial address. Unordered, that
+    # was the lowest address, often one the node left months ago (nas3 dialled
+    # gateway2 and zmc1 at dead addresses and showed them down for good).
     my $peer_rows = $db->dbh->selectall_arrayref(
-        "SELECT host, port, cluster_member FROM peers WHERE port = ?",
+        "SELECT host, port, cluster_member FROM peers WHERE port = ?
+          ORDER BY last_seen DESC, host",
         { Slice => {} }, $port,
     );
 
