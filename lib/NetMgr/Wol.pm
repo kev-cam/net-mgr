@@ -313,6 +313,31 @@ sub format_wakeup_snapshot {
     } sort keys %$s;
 }
 
+# The USB device name (3-2, 7-2.3) of sysfs device PATH, or undef when PATH
+# is not a USB device: a root hub (usbN), an interface (3-2:1.0), or
+# something else named N-M, such as a Thunderbolt router (domain0/0-0) or
+# an I2C client behind a USB bridge (.../3-1:1.0/i2c-5/5-0038).
+sub usb_dev_name {
+    my ($path) = @_;
+    return ($path // '') =~ m{/usb(\d+)(?:/\1-[\d.]+)*/(\1-[\d.]+)\z} ? $2 : undef;
+}
+
+# How to name USB device NAME in a wake report, from its sysfs attributes
+# (manufacturer, product, idVendor, idProduct, bDeviceClass). undef for a
+# hub, which signals for whatever is plugged into it, and for a device
+# without idVendor, which is no USB device. The strings come from the
+# device itself, so control characters are blanked: the label goes into the
+# key=value LAST file and the journal.
+sub usb_label {
+    my ($name, $a) = @_;
+    return undef if !defined $a->{idVendor} || ($a->{bDeviceClass} // '') eq '09';
+    my ($mf, $pr) = map { (my $s = $_ // '') =~ s/[\x00-\x1f\x7f]+/ /g; $s =~ s/\A\s+|\s+\z//g; $s }
+                    @$a{qw(manufacturer product)};
+    my $what = !length $pr ? join(':', map { $_ // '?' } @$a{qw(idVendor idProduct)})
+             : length $mf && index($pr, $mf) != 0 ? "$mf $pr" : $pr;
+    return "$what (USB $name)";
+}
+
 # Wakeup sources that fired between PRE and POST: [name, device, physical].
 sub woke_sources {
     my ($pre, $post) = @_;
@@ -331,11 +356,12 @@ sub woke_sources {
 # A source is a NIC's only when it is the NIC's own device (directly or as an
 # ACPI companion's physical node), or the USB device directly above a USB
 # NIC's interface — never a bridge, hub or controller, which a shared wake
-# event lights up along with everything else behind it. Sources that are not
-# a NIC, the RTC or a button are summed up at the end rather than named as
-# causes.
+# event lights up along with everything else behind it. USB maps a USB
+# device's path -> its usb_label(): a keyboard, mouse or remote receiver
+# that signalled is named. Sources that are none of these are summed up at
+# the end rather than named as causes.
 sub explain_wake {
-    my ($fired, $ifaces, $rtc_dev, $rtc_fired) = @_;
+    my ($fired, $ifaces, $rtc_dev, $rtc_fired, $usb) = @_;
     my (@cause, @other, %seen);
     if ($rtc_fired) { push @cause, 'RTC alarm'; $seen{'RTC alarm'} = 1 }
     for my $f (@$fired) {
@@ -355,6 +381,7 @@ sub explain_wake {
         $w //= 'power button' if $n =~ /\A(?:LNXPWRBN|PNP0C0C)/;
         $w //= 'sleep button' if $n =~ /\APNP0C0E/;
         $w //= 'lid'          if $n =~ /\APNP0C0D/;
+        $w //= $usb->{$dev}   if $usb && length($dev // '');
         if (defined $w) { push @cause, $w unless $seen{$w}++ }
         else            { push @other, $n }
     }

@@ -210,8 +210,9 @@ Show what woke the machine after the last sleep that
 .B net-suspend
 started: when it slept, when it woke, what woke it, and the RTC alarm left
 pending. The cause is a Wake-on-LAN packet on a named NIC, the RTC alarm,
-or a button; any other wakeup sources that signalled at the same moment
-(bridges and controllers often do) are counted separately.
+a button, or a USB device such as a keyboard, mouse or remote receiver,
+named by its product string; any other wakeup sources that signalled at
+the same moment (bridges and controllers often do) are counted separately.
 Does not need root.
 .SH SLEEP HOOK
 net-mgr installs a hook into systemd's system-sleep directory (usually

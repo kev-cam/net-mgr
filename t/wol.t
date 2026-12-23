@@ -232,6 +232,38 @@ is_deeply(why(['6-1']), ['Wake-on-LAN packet on enx3c8cf8ea88e1'], 'USB device d
 is_deeply(why(['0000:00:10.0']), ['1 other wakeup source (0000:00:10.0)'], 'the USB controller alone is not the NIC');
 is_deeply(why([ '0000:00:10.0', '3-2' ]), ['2 other wakeup sources (0000:00:10.0, 3-2)'],
           'a USB keyboard on the same controller is not the NIC');
+my %usb = ('/sys/devices/pci0000:00/0000:00:10.0/usb3/3-2' => 'Logitech G413 Silver Mechanical Gaming Keyboard (USB 3-2)');
+is_deeply([ NetMgr::Wol::explain_wake([ NetMgr::Wol::woke_sources($pre, fire('0000:00:10.0', '3-2')) ],
+                                      \%ifs, $RTCDEV, 0, \%usb) ],
+          [ 'Logitech G413 Silver Mechanical Gaming Keyboard (USB 3-2)', '+1 other wakeup source at the same time' ],
+          'a named USB keyboard is the cause; its controller is counted');
+is_deeply([ NetMgr::Wol::explain_wake([ NetMgr::Wol::woke_sources($pre, fire('6-1')) ],
+                                      \%ifs, $RTCDEV, 0, { '/sys/devices/pci0000:00/0000:00:10.0/usb6/6-1' => 'AX88179 (USB 6-1)' }) ],
+          ['Wake-on-LAN packet on enx3c8cf8ea88e1'], 'the USB NIC is still a Wake-on-LAN wake, not a USB device');
+is(NetMgr::Wol::usb_label('4-1', { manufacturer => 'Logitech', product => 'G413 Silver Mechanical Gaming Keyboard',
+                                   idVendor => '046d', idProduct => 'c33a', bDeviceClass => '00' }),
+   'Logitech G413 Silver Mechanical Gaming Keyboard (USB 4-1)', 'usb_label: manufacturer + product');
+is(NetMgr::Wol::usb_label('5-1', { manufacturer => 'Logitech', product => 'Logitech USB Receiver', idVendor => '046d' }),
+   'Logitech USB Receiver (USB 5-1)', 'usb_label: product already names the maker');
+is(NetMgr::Wol::usb_label('7-2', { idVendor => '15c2', idProduct => '0038' }),
+   '15c2:0038 (USB 7-2)', 'usb_label: no strings, vendor:product id');
+is(NetMgr::Wol::usb_label('7-2', { product => 'USB2.0 Hub', idVendor => '05e3', bDeviceClass => '09' }), undef,
+   'usb_label: hubs are not causes');
+is(NetMgr::Wol::usb_label('0-1', {}), undef, 'usb_label: no idVendor, no USB device');
+is(NetMgr::Wol::usb_label('3-2', { manufacturer => "Ac\x1b[31mme", product => "Key\nslept_at=1\r", idVendor => '1234' }),
+   'Ac [31mme Key slept_at=1 (USB 3-2)', 'usb_label: control characters in device strings are blanked');
+is(NetMgr::Wol::usb_label('3-2', { product => "\n\t", idVendor => '1234', idProduct => '5678' }),
+   '1234:5678 (USB 3-2)', 'usb_label: an all-control product falls back to the ids');
+my %usbpath = (
+    '/sys/devices/pci0000:00/0000:00:12.0/usb4/4-1'              => '4-1',
+    '/sys/devices/pci0000:00/0000:00:13.2/usb7/7-2/7-2.3'        => '7-2.3',
+    '/sys/devices/pci0000:00/0000:00:12.0/usb4'                  => undef,
+    '/sys/devices/pci0000:00/0000:00:12.0/usb4/4-1/4-1:1.0'      => undef,
+    '/sys/devices/pci0000:00/0000:00:0d.2/domain0/0-0'           => undef,
+    '/sys/devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1'       => undef,
+    '/sys/devices/pci0000:00/0000:00:12.0/usb3/3-1/3-1:1.0/i2c-5/5-0038' => undef,
+);
+is(NetMgr::Wol::usb_dev_name($_), $usbpath{$_}, 'usb_dev_name ' . ($_ =~ s{.*/}{}r)) for sort keys %usbpath;
 is_deeply(why(['00:04']), ['RTC alarm'], "the RTC's own device");
 is_deeply(why([ '00:04', 'alarmtimer.0.auto' ], 1), ['RTC alarm'], 'RTC, deduplicated with rtc_fired');
 is_deeply(why(['LNXPWRBN:00']), ['power button'], 'power button');
