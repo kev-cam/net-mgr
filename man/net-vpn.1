@@ -81,9 +81,11 @@ gets its own
 .IR /etc/net-mgr/secrets/vpn- NAME .
 Rerun
 .B setup
-with
+for any one of the configs with
 .B \-\-user
-to change them.
+(or
+.BR \-\-password\-file )
+to change them; every config of that provider then uses the new ones.
 .SH BACKENDS
 .TP
 .B nm
@@ -145,6 +147,9 @@ UDP 1194.
 .TP
 .BI \-\-ovpn " FILE"
 Use this OpenVPN client config instead of a NameCheap location.
+Its config cannot be called
+.BR namecheap ,
+which would share that provider's credentials.
 .TP
 .BI \-\-user " USER\fR, " \-u " USER"
 Set the username and prompt for the password.

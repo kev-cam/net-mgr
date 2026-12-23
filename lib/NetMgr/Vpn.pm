@@ -202,6 +202,15 @@ sub parse_auth {
     return ($u, $p);
 }
 
+# Whether an openvpn/nmcli output LINE says the server refused the login:
+# openvpn's AUTH_FAILED and the auth-failure restart it causes, or NM having
+# no secrets to send. Not tls-auth/tls-crypt "packet authentication failed",
+# which is a key mismatch, not a credentials one.
+sub auth_refused {
+    my ($line) = @_;
+    return ($line // '') =~ /\bAUTH_FAILED\b|\bauth-failure\b|secrets were required/i ? 1 : 0;
+}
+
 # `ip -4 route get ADDR` -> { via, dev, src }; via undef when directly connected.
 sub parse_route_get {
     my ($out) = @_;

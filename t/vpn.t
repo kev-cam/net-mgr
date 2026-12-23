@@ -137,6 +137,16 @@ is_deeply([ NetMgr::Vpn::parse_auth("u\np\n") ], [ 'u', 'p' ], 'auth file');
 is_deeply([ NetMgr::Vpn::parse_auth("u\r\np w:x\n") ], [ 'u', 'p w:x' ], 'auth file, CRLF, odd password');
 is_deeply([ NetMgr::Vpn::parse_auth("only\n") ], [], 'one line is not an auth file');
 
+ok(NetMgr::Vpn::auth_refused('AUTH: Received control message: AUTH_FAILED'), 'AUTH_FAILED is a refused login');
+ok(NetMgr::Vpn::auth_refused('SIGUSR1[soft,auth-failure] received, process restarting'), 'auth-failure restart');
+ok(NetMgr::Vpn::auth_refused('Error: Connection activation failed: Secrets were required, but not provided'),
+   'NM had no secrets');
+ok(!NetMgr::Vpn::auth_refused('TLS Error: incoming packet authentication failed from [AF_INET]1.2.3.4:1194'),
+   'tls-auth key mismatch is not a refused login');
+ok(!NetMgr::Vpn::auth_refused('Authenticate/Decrypt packet error: packet HMAC authentication failed'), 'HMAC error neither');
+ok(!NetMgr::Vpn::auth_refused('TLS-CRYPT ERROR: packet authentication failed'), 'tls-crypt error neither');
+ok(!NetMgr::Vpn::auth_refused('Error: Connection activation failed: No valid secrets'), "nmcli's own text says nothing");
+
 is_deeply(NetMgr::Vpn::parse_route_get("1.1.1.1 via 10.0.2.2 dev enp0s3 src 10.0.2.15 uid 1002 \n    cache \n"),
           { via => '10.0.2.2', dev => 'enp0s3', src => '10.0.2.15' }, 'route get via gateway');
 is_deeply(NetMgr::Vpn::parse_route_get("192.168.1.5 dev eth0 src 192.168.1.2 uid 0\n"),

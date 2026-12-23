@@ -40,6 +40,7 @@ use Getopt::Long qw(GetOptionsFromArray :config no_ignore_case bundling);
 use File::Path qw(make_path remove_tree);
 use File::Temp qw(tempdir);
 use IO::Uncompress::Unzip qw($UnzipError);
+use Time::HiRes ();
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use NetMgr::Secret ();
@@ -256,15 +257,58 @@ sub nm_delete_profile {
         for grep { $_->{name} eq $id } nm_connections();
 }
 
+# The other NM configs that use secret SECRET: they hold their own copy of
+# the credentials, so new ones given to config NAME must be copied to them.
+sub nm_sharing {
+    my ($name, $secret) = @_;
+    return grep { $_->{name} ne $name && ($_->{secret} // '') eq $secret
+                  && ($_->{backend} // '') eq 'nm' } all_configs();
+}
+
+# Write the credentials into config NAME's NM keyfile, saved by the system
+# (password-flags=0) so the desktop's VPN toggle connects without asking.
+sub nm_set_creds {
+    my ($name, $user, $pass) = @_;
+    my $id = NetMgr::Vpn::nm_id($name);
+    my ($c) = grep { $_->{name} eq $id } nm_connections();
+    return "no NetworkManager profile $id" unless $c;
+    return "profile $id has no keyfile to store credentials in" unless $c->{file} && -f $c->{file};
+    my $kf = slurp($c->{file}) // return "read $c->{file}: $!";
+    $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn', [ username => $user, 'password-flags' => '0' ]);
+    $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn-secrets', [ password => $pass ]);
+    spew($c->{file}, $kf, 0600);
+    my ($out, $rc) = capture('nmcli', 'connection', 'load', $c->{file});
+    return $rc ? "nmcli connection load $c->{file} failed:\n$out" : undef;
+}
+
+# The last N journal lines matching MATCH (journalctl args) logged since
+# T0 (sub-second, so the teardown of a config stopped just before is not
+# included), plus any credentials verdict that scrolled out of them.
+sub journal_tail {
+    my ($t0, $n, @match) = @_;
+    # Not -n: before systemd 254, -n with --since keeps the oldest lines.
+    my ($log) = capture('journalctl', '-q', @match, '--no-pager', '-o', 'cat',
+                        '--since', sprintf('@%.6f', $t0));
+    my @l = split /^/m, $log;
+    return $log if @l <= $n;
+    return join '', (grep { NetMgr::Vpn::auth_refused($_) } @l[0 .. $#l - $n]), @l[$#l - $n + 1 .. $#l];
+}
+
 sub backend_up {
     my ($m) = @_;
     if ($m->{backend} eq 'nm') {
+        my $t0 = Time::HiRes::time();
         my ($out, $rc) = capture('nmcli', '--wait', '90', 'connection', 'up', 'id',
                                  NetMgr::Vpn::nm_id($m->{name}));
-        return (!$rc, $out);
+        return (1, $out) unless $rc;
+        # nmcli gives only NM's view: after the server refuses the password it
+        # says "No valid secrets". The reason is in openvpn's own log.
+        my $log = journal_tail($t0, 12, '-t', 'nm-openvpn');
+        $log =~ s/^/  /mg;
+        return (0, $out . ($log =~ /\S/ ? "openvpn log:\n$log" : ''));
     }
     my $unit = NetMgr::Vpn::unit_of($m->{name});
-    my $t0 = time;
+    my $t0 = Time::HiRes::time();
     run_ok('systemctl', 'reset-failed', $unit);
     my ($out, $rc) = capture('systemctl', 'start', '--no-block', $unit);
     return (0, $out) if $rc;
@@ -279,10 +323,9 @@ sub backend_up {
         select undef, undef, undef, 0.5;
     }
     return (1, '') if $st eq 'active';
-    my ($log) = capture('journalctl', '-u', $unit, '--no-pager', '-o', 'cat',
-                        '-n', '25', '--since', '@' . $t0);
+    my $log = journal_tail($t0, 25, '-u', $unit);
     run_ok('systemctl', 'stop', $unit);
-    return (0, "($unit is '$st' after " . (time - $t0) . "s)\n" . $log);
+    return (0, "($unit is '$st' after " . int(time - $t0) . "s)\n" . $log);
 }
 
 sub backend_down {
@@ -472,6 +515,10 @@ sub cmd_setup {
         && $old && ($old->{provider} // '') eq 'custom';
 
     if (defined $o{ovpn}) {
+        # Its credentials go in vpn-NAME, which for a provider's name is that
+        # provider's shared secret.
+        die_msg("'$name' is a provider's name; call a --ovpn config something else", 2)
+            if $NetMgr::Vpn::PROVIDERS{$name};
         $ovpn = slurp($o{ovpn}) // die_msg("read $o{ovpn}: $!");
         die_msg("$o{ovpn} has no 'remote' line — not an OpenVPN client config")
             unless $ovpn =~ /^\s*remote\s/m;
@@ -525,8 +572,9 @@ sub cmd_setup {
 
     # Credentials: from --password-file, asked for, or the ones already stored.
     my $secret_path = NetMgr::Secret::dir() . "/$m{secret}";
-    my ($user, $pass);
+    my ($user, $pass, $new_creds);
     if (defined $o{'password-file'}) {
+        $new_creds = 1;
         my $t = slurp($o{'password-file'}) // die_msg("read $o{'password-file'}: $!");
         ($user, $pass) = NetMgr::Vpn::parse_auth($t);
         if (!defined $user && defined $o{user}) {           # a file with only the password
@@ -547,6 +595,7 @@ sub cmd_setup {
             $user = $o{user} // prompt_tty('username');
             $pass = prompt_tty('password', 1);
             die_msg("username and password are both needed") unless length $user && length $pass;
+            $new_creds = 1;
         }
     } elsif (!$dry) {
         my ($t, $err) = NetMgr::Secret::get($m{secret});
@@ -573,6 +622,8 @@ sub cmd_setup {
         print "# config $name: $label, backend $backend\n";
         print "# metadata -> ", meta_path($name), "\n", NetMgr::Vpn::format_meta(\%m);
         print "# credentials -> $secret_path", (-e $secret_path && !defined $user ? " (kept)" : ''), "\n";
+        print "# credentials also -> NetworkManager profile ", NetMgr::Vpn::nm_id($_->{name}), "\n"
+            for ($new_creds || defined $o{user} || !-e $secret_path) ? nm_sharing($name, $m{secret}) : ();
         if ($backend eq 'nm') {
             my ($t, $pem) = NetMgr::Vpn::split_ca($ovpn, $ca_path);
             print "# CA -> $ca_path\n" if defined $pem;
@@ -611,19 +662,16 @@ sub cmd_setup {
         my ($c) = grep { $_->{name} eq NetMgr::Vpn::nm_id($name) } nm_connections();
         die_msg("imported profile " . NetMgr::Vpn::nm_id($name) . " not found") unless $c;
         die_msg("profile has no keyfile to store credentials in") unless $c->{file} && -f $c->{file};
-        # Credentials and the rest go straight into the keyfile: vpn.data is a
+        # Settings and credentials go straight into the keyfile: vpn.data is a
         # dict nmcli can only replace whole, and passing the password in argv
-        # would show it in ps. Saved by the system (password-flags=0), so the
-        # desktop's VPN toggle connects without asking.
+        # would show it in ps.
         my $kf = slurp($c->{file}) // die_msg("read $c->{file}: $!");
         $kf = NetMgr::Vpn::keyfile_set($kf, 'connection', [ autoconnect => 'false' ]);
-        $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn', [ username => $user, 'password-flags' => '0' ]);
-        $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn-secrets', [ password => $pass ]);
         # Prefer the tunnel's DNS over every other link's while it is up.
         $kf = NetMgr::Vpn::keyfile_set($kf, 'ipv4', [ 'dns-priority' => '-50' ]);
         spew($c->{file}, $kf, 0600);
-        ($out, $rc) = capture('nmcli', 'connection', 'load', $c->{file});
-        die_msg("nmcli connection load $c->{file} failed:\n$out") if $rc;
+        my $err = nm_set_creds($name, $user, $pass);
+        die_msg($err) if $err;
     } else {
         nm_delete_profile($name);                  # in case it was an nm config before
         unlink $ca_path;
@@ -635,6 +683,16 @@ sub cmd_setup {
             . " or resolvconf, then rerun setup.\n" unless $dns;
     }
     spew(meta_path($name), NetMgr::Vpn::format_meta(\%m), 0644);
+
+    # The credentials are shared by every config of the provider, but each NM
+    # profile holds its own copy (openvpn configs read the secret file).
+    if ($new_creds) {
+        for my $other (nm_sharing($name, $m{secret})) {
+            my $err = nm_set_creds($other->{name}, $user, $pass);
+            print $err ? "net-vpn: $other->{name} keeps its old credentials: $err\n"
+                       : "net-vpn: new credentials saved in $other->{name} too\n";
+        }
+    }
 
     my $n = () = all_configs();
     print "net-vpn: config '$name' ready — $label, backend $backend\n"
@@ -673,10 +731,12 @@ sub cmd_start {
     unless ($ok) {
         unpin_routes($m->{name});
         print STDERR "net-vpn: $m->{name} did not come up:\n$out";
-        print STDERR "net-vpn: the server refused the credentials. NameCheap wants the FastVPN"
-            . " *network* username/password (FastVPN panel), not the namecheap.com login:\n"
-            . "  sudo net-vpn setup $m->{name} --user USERNAME\n"
-            if $out =~ /AUTH_FAILED|auth.*fail|secrets were required/i;
+        print STDERR "net-vpn: the server refused the credentials."
+            . (($m->{provider} // '') eq 'namecheap'
+               ? " NameCheap wants the FastVPN *network* username/password (FastVPN panel),"
+                 . " not the namecheap.com login" : '')
+            . ":\n  sudo net-vpn setup $m->{name} --user USERNAME\n"
+            if grep { NetMgr::Vpn::auth_refused($_) } split /\n/, $out;
         return 1;
     }
     print "net-vpn: up — traffic leaves via ", egress(), "\n";
