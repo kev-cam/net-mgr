@@ -1,0 +1,290 @@
+.TH NET-SUSPEND 1 "2026-12-23" "net-mgr" "User Commands"
+.SH NAME
+net-suspend \- enable Wake-on-LAN, then put this machine to sleep
+.SH SYNOPSIS
+.B net-suspend
+.RB [ \-\-iface
+.IR IF ]...
+.RB [ \-\-hibernate | \-\-hybrid | \-\-poweroff ]
+.RB [ \-\-wake\-after
+.IR DUR ]
+.RB [ \-\-wake\-at
+.IR TIME ]
+.RB [ \-\-no\-mythtv ]
+.RB [ \-\-preroll
+.IR DUR ]
+.RB [ \-\-delay
+.IR SECS ]
+.RB [ \-\-force ]
+.RB [ \-\-allow\-no\-wake ]
+.RB [ \-\-dry\-run ]
+.RB [ \-\-quiet ]
+.br
+.B net-suspend \-\-check
+.RI [ options ]
+.br
+.B net-suspend \-\-last
+.SH DESCRIPTION
+.B net-suspend
+makes sure the machine can be woken over the network, then suspends it
+(or hibernates it, or powers it off).
+Wake it again from another net-mgr host on the same LAN with
+.BI "net-wakeup " HOST\fR.
+.PP
+Before sleeping it does the following for each wired NIC that can wake on a
+magic packet (or only for the
+.B \-\-iface
+ones):
+.IP \(bu 2
+sets the NIC's Wake-on mode to include
+.B g
+(magic packet) with
+.BR "ethtool \-s" ,
+keeping any other wake flags that are already on, and reads it back to confirm;
+.IP \(bu 2
+writes
+.B enabled
+to
+.I power/wakeup
+on the NIC's device and on every device above it in sysfs that has that file.
+A USB NIC's wake signal must pass through its hub and USB controller, and a
+PCI NIC's through its bridge. With any of those disabled,
+.B Wake-on: g
+alone does nothing. Some USB drivers (ax88179_178a, for one) record the
+Wake-on setting but never enable the device's own USB wakeup.
+.PP
+This happens before sleep is requested, and that order matters:
+NetworkManager leaves a NIC configured through sleep only if its Wake-on is
+already enabled when the request arrives.
+.PP
+It refuses to strand the machine. If no NIC with a link can be armed and no
+RTC alarm is set, it does not sleep, and
+.B \-\-force
+does not change that; only
+.B \-\-allow\-no\-wake
+does. It also asks logind whether the mode is possible at all: a machine
+with no resume device cannot hibernate, and that is refused up front rather
+than failing after the command has returned.
+.PP
+It sleeps through
+.BR systemctl ,
+so logind gives NetworkManager, MythTV and the desktop their usual notice.
+When run from a remote session, it waits 3 seconds after returning (see
+.BR \-\-delay ),
+so the ssh command exits cleanly instead of hanging. This also works under
+.BR sudo ,
+which drops
+.BR SSH_CONNECTION :
+the session is found through logind.
+.SH MYTHTV
+If a
+.B mythbackend
+runs on the machine,
+.B net-suspend
+asks it first, through its Services API on 127.0.0.1:6544 and
+.BR "mythshutdown \-\-status 1" .
+It will not sleep (without
+.BR \-\-force )
+while the backend is recording, has a busy encoder, is transcoding,
+commercial-flagging, grabbing guide data or running queued jobs, or has
+shutdown locked; while a local mythfrontend reports it is not idle; when a
+recording is due within the preroll; or when it cannot tell, because the API
+does not answer, the schedule cannot be read, or
+.B mythshutdown
+fails.
+.PP
+Otherwise it sets an RTC alarm for the next recording that will actually
+record (WillRecord or Pending, never a conflict). The alarm is for the
+recording's own start, including any start-early from its rule, minus
+.BR \-\-preroll .
+Configured daily wake periods are alarm candidates too. If that alarm cannot
+be set, it does not sleep (without
+.BR \-\-force ).
+An alarm more than about a month away, which RTCs commonly cannot hold, is
+brought forward to the latest time the RTC accepts. Waking early is
+harmless when MythTV's idle shutdown is off: the machine stays up until the
+recording.
+.PP
+The RTC holds a single alarm. If one set by something else is already
+pending,
+.B net-suspend
+keeps it when it comes first. Otherwise it replaces it for the sleep and
+puts it back afterwards (or when the run is abandoned).
+Guide-data grabs are not a reason to wake: they run at the next wake.
+.PP
+After any wake, the sleep hook makes sure the alarm for the next recording
+is still pending. It replaces a user
+.B \-\-wake\-at
+alarm that has served its purpose, so a later sleep from the desktop or the
+power key still wakes in time.
+.B \-\-no\-mythtv
+skips all of this, both the busy check and the alarm.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-iface " \fIIF"
+Use only this NIC (repeatable). The default is every wired, physical NIC
+whose
+.B Supports Wake-on
+includes
+.BR g .
+Naming a NIC that cannot wake on a magic packet is an error.
+.TP
+.B \-\-hibernate
+Hibernate instead of suspending. Needs swap large enough for the image.
+.TP
+.B \-\-hybrid
+Hybrid sleep: suspend, after writing a hibernation image.
+.TP
+.B \-\-poweroff
+Power off. A USB NIC cannot wake a powered-off machine under Linux, because
+USB remote wakeup is armed only for suspend and hibernate, so USB NICs do
+not count here. A PCI NIC's wake from S5 depends on the firmware: when
+.I /proc/acpi/wakeup
+lists it as S4 or shallower, the report says so. Many boards need
+power-on-by-PCIe enabled in the BIOS setup. Shutdown inhibitors, not sleep
+ones, are checked.
+.TP
+.BI \-\-wake\-after " DUR"
+Also wake by RTC alarm after
+.IR DUR :
+.BR 90m ,
+.BR 2h ,
+.BR 1h30m ,
+.BR 45s ,
+.BR 1d .
+A bare number is minutes.
+.TP
+.BI \-\-wake\-at " TIME"
+Also wake by RTC alarm at
+.I TIME
+(local time):
+.B HH:MM
+(the next time the clock shows it) or
+.BR "'YYYY-MM-DD HH:MM'" .
+When several alarms apply (this option,
+.BR \-\-wake\-after ,
+the next MythTV recording), the earliest is used.
+.TP
+.B \-\-no\-mythtv
+Do not consult a local MythTV backend.
+.TP
+.BI \-\-preroll " DUR"
+How long before the next MythTV recording to wake (default 10m). Under 6m
+draws a warning: mythbackend does not notice a resume at once and can take
+about 5 minutes to act on its schedule.
+.TP
+.BI \-\-delay " SECS"
+Wait
+.I SECS
+seconds before sleeping. The wait runs as a transient systemd timer, so
+.B net-suspend
+returns at once. The default is 3 when run over ssh, 0 otherwise.
+.TP
+.BR \-f ", " \-\-force
+Sleep even if MythTV is busy or cannot be asked, a blocking inhibitor is
+held, logind says the mode is not allowed right now, or an RTC alarm cannot
+be set. The overridden reasons are printed. It does not override logind
+saying the mode is impossible, or the guard against sleeping with nothing
+able to wake the machine.
+.TP
+.B \-\-allow\-no\-wake
+Sleep even if no NIC can be armed and no RTC alarm is set, so that only the
+power button will wake the machine.
+.TP
+.BR \-n ", " \-\-dry\-run
+Show the report and what would be done; change nothing.
+.TP
+.BR \-q ", " \-\-quiet
+Print only errors. With
+.BR \-\-dry\-run ,
+print only the plan.
+.TP
+.B \-\-check
+Print the report (NICs, MAC addresses, link, current and supported Wake-on
+modes, any disabled device on each NIC's wake path, MythTV state, the RTC
+alarm that would be set, other logged-in sessions) and say whether the
+machine could be woken and whether a run would refuse. Changes nothing.
+.TP
+.B \-\-last
+Show what woke the machine after the last sleep that
+.B net-suspend
+started: when it slept, when it woke, what woke it, and the RTC alarm left
+pending. The cause is a Wake-on-LAN packet on a named NIC, the RTC alarm,
+or a button; any other wakeup sources that signalled at the same moment
+(bridges and controllers often do) are counted separately.
+Does not need root.
+.SH SLEEP HOOK
+net-mgr installs a hook into systemd's system-sleep directory (usually
+.IR /usr/lib/systemd/system-sleep/net-suspend ).
+It acts only on a sleep that
+.B net-suspend
+requested within the last 10 minutes, recorded in
+.IR /run/net-suspend/armed .
+Every other sleep is left alone, and state from a sleep that never happened
+is discarded.
+At
+.B pre
+it sets Wake-on again, in case a driver reset it, and snapshots the counters
+in
+.IR /sys/class/wakeup .
+At
+.B post
+it compares the counters to find what woke the machine, records the result
+for
+.B \-\-last
+and the journal (tag
+.BR net-suspend ),
+and leaves the RTC alarm set for the next MythTV recording.
+.B net-suspend
+warns if the hook is not installed.
+.SH EXIT STATUS
+.TP
+.B 0
+It slept, or will after
+.BR \-\-delay ;
+or, with
+.BR \-\-check ,
+the machine could be woken and a run would go ahead.
+.TP
+.B 1
+Refused or failed; with
+.BR \-\-check ,
+nothing could wake the machine.
+.TP
+.B 2
+Usage error, including any stray word on the command line: a mistyped
+.B "net-suspend check"
+does not suspend.
+.TP
+.B 3
+.RB ( \-\-check
+only) The machine could be woken, but a run would refuse.
+.SH FILES
+.TP
+.I /run/net-suspend/armed
+State of a pending
+.B net-suspend
+sleep.
+.TP
+.I /var/lib/net-mgr/net-suspend.last
+The last wake report.
+.TP
+.I /sys/class/rtc/rtc0/wakealarm
+The RTC alarm. It is set in the RTC's own time base, so an RTC kept on local
+time (common when the machine dual-boots Windows) still wakes at the right
+moment.
+.SH EXAMPLES
+.nf
+sudo net-suspend                      # WOL on, suspend
+sudo net-suspend \-\-check              # could anything wake it?
+sudo net-suspend \-\-wake\-at 06:30       # WOL, and the RTC at 06:30 regardless
+ssh mediapc sudo net-suspend          # returns, then sleeps 3 s later
+net-wakeup mediapc                    # from another host on the LAN
+net-suspend \-\-last                    # what woke it
+.fi
+.SH SEE ALSO
+.BR net-wakeup ,
+.BR ethtool (8),
+.BR systemd-suspend.service (8),
+.BR rtcwake (8),
+.BR net-mgr (7)

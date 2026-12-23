@@ -27,11 +27,14 @@ RECOVERYDIR?= $(PREFIX)/lib/net-mgr/recovery
 MANDIR     ?= $(PREFIX)/share/man
 SYSCONFDIR ?= /etc
 UNITDIR    ?= $(SYSCONFDIR)/systemd/system
+# systemd only runs sleep hooks from its own lib dir, never from PREFIX.
+SLEEPDIR   ?= $(shell d=$$(pkg-config --variable=systemdsleepdir systemd 2>/dev/null); echo $${d:-/usr/lib/systemd/system-sleep})
+SLEEPHOOKS  = net-suspend
 CGIDIR     ?= /usr/lib/cgi-bin
 APACHE_CONF_DIR ?= $(SYSCONFDIR)/apache2/conf-available
 DESTDIR    ?=
 
-BINS  = net-add-public-dns net-alias net-bitchat-bridge net-bitchat-helper-wrap net-mgr-bitchat-setup net-chat net-chat-askpass net-chat-autoresponder net-poll-ap net-audit net-audit-aps net-cluster net-cluster-gui net-config-gui net-connect net-ddns net-ddnx net-dhcp-cycle net-diag net-discover net-find net-fw net-gen-apache-conf net-gen-dnsmasq net-gen-guacamole net-gen-hosts net-import-dhcp net-import-dnsmasq net-import-ssh-forwards net-fix net-ipv6 net-isp net-link-stats net-lookup net-mac net-name net-peer net-ping net-purge net-vlan net-kill-rogue-dhcp net-reserve net-roam net-router net-run-app net-scan net-report net-set net-show net-onvif net-range net-tp-scan net-tunnel net-he-tunnel net-uplink-probe net-var net-wakeup net-vpn net-watch net-wifi net-wifi-survey net-zones
+BINS  = net-add-public-dns net-alias net-bitchat-bridge net-bitchat-helper-wrap net-mgr-bitchat-setup net-chat net-chat-askpass net-chat-autoresponder net-poll-ap net-audit net-audit-aps net-cluster net-cluster-gui net-config-gui net-connect net-ddns net-ddnx net-dhcp-cycle net-diag net-discover net-find net-fw net-gen-apache-conf net-gen-dnsmasq net-gen-guacamole net-gen-hosts net-import-dhcp net-import-dnsmasq net-import-ssh-forwards net-fix net-ipv6 net-isp net-link-stats net-lookup net-mac net-name net-peer net-ping net-purge net-vlan net-kill-rogue-dhcp net-reserve net-roam net-router net-run-app net-scan net-report net-set net-show net-onvif net-range net-tp-scan net-tunnel net-he-tunnel net-uplink-probe net-var net-wakeup net-suspend net-vpn net-watch net-wifi net-wifi-survey net-zones
 
 # Symlinks installed pointing at net-run-app — each link picks its
 # behavior from basename($0) so adding a new wrapper is a one-line
@@ -52,9 +55,9 @@ MAN1S = net-alias.1 net-chat.1 net-connect.1 net-diag.1 net-discover.1 net-fix.1
         net-gen-dnsmasq.1 net-import-dhcp.1 net-import-dnsmasq.1 \
         net-import-ssh-forwards.1 net-name.1 net-ping.1 \
         net-poll-ap.1 net-report.1 net-reserve.1 net-roam.1 net-router.1 net-scan.1 \
-        net-show.1 net-tp-scan.1 net-var.1 net-vpn.1 net-watch.1
+        net-show.1 net-suspend.1 net-tp-scan.1 net-var.1 net-vpn.1 net-watch.1
 MAN7S = net-mgr.7
-LIBS  = NetMgr/Where.pm NetMgr/Protocol.pm NetMgr/Addr.pm NetMgr/Vlan.pm NetMgr/Wg.pm NetMgr/Vpn.pm NetMgr/Tunnel.pm NetMgr/Ddns.pm NetMgr/Secret.pm NetMgr/HE.pm NetMgr/Config.pm NetMgr/DB.pm \
+LIBS  = NetMgr/Where.pm NetMgr/Protocol.pm NetMgr/Addr.pm NetMgr/Vlan.pm NetMgr/Wg.pm NetMgr/Vpn.pm NetMgr/Wol.pm NetMgr/Tunnel.pm NetMgr/Ddns.pm NetMgr/Secret.pm NetMgr/HE.pm NetMgr/Config.pm NetMgr/DB.pm \
         NetMgr/Manager.pm NetMgr/Client.pm NetMgr/Multi.pm NetMgr/Mesh.pm \
         NetMgr/Election.pm NetMgr/AutoDiscover.pm NetMgr/Resolver.pm \
         NetMgr/Relay.pm NetMgr/Vendor.pm NetMgr/Subnets.pm \
@@ -108,6 +111,7 @@ check '{ dpkg -l mariadb-server 2>/dev/null | grep -q "^ii "; } \
     || { dpkg -l mysql-server-8.4 2>/dev/null | grep -q "^ii "; }' \
                                   mariadb-server    'MariaDB or MySQL server (either is fine)'; \
 check_opt '/usr/bin/perl -MNet::DNS -e 1' libnet-dns-perl 'Net::DNS — only needed if you run sbin/net-dns'; \
+check_opt 'command -v ethtool'    ethtool           'ethtool — net-suspend (Wake-on-LAN)'; \
 check_opt 'command -v openvpn'    openvpn           'openvpn — net-vpn (add network-manager-openvpn on NM hosts)'; \
 miss=$$(echo $$miss | tr ' ' '\n' | sort -u | tr '\n' ' '); \
 miss=$${miss% }; miss=$${miss# }; \
@@ -156,6 +160,8 @@ list:
 	@echo
 	@echo "systemd units → $(DESTDIR)$(UNITDIR):"
 	@for f in $(UNITS); do echo "  $$f"; done
+	@echo "systemd sleep hooks → $(DESTDIR)$(SLEEPDIR) (systemd hosts only):"
+	@for f in $(SLEEPHOOKS); do echo "  $$f"; done
 	@echo
 	@echo "scripts will have their 'use lib' rewritten to:"
 	@echo "  $(PERL5DIR)"
@@ -292,6 +298,15 @@ install: .version
 	  echo "  systemd/$$f → $(DESTDIR)$(UNITDIR)/$$f"; \
 	  $(INSTALL) -m 644 systemd/$$f $(DESTDIR)$(UNITDIR)/$$f; \
 	done
+	@if [ -n "$(DESTDIR)" ] || [ -d /run/systemd/system ]; then \
+	  $(INSTALL) -d $(DESTDIR)$(SLEEPDIR); \
+	  for f in $(SLEEPHOOKS); do \
+	    echo "  systemd/$$f.sleep → $(DESTDIR)$(SLEEPDIR)/$$f"; \
+	    sed -e 's|@BINDIR@|$(BINDIR)|g' systemd/$$f.sleep > $(DESTDIR)$(SLEEPDIR)/$$f.tmp && \
+	    chmod 755 $(DESTDIR)$(SLEEPDIR)/$$f.tmp && \
+	    mv $(DESTDIR)$(SLEEPDIR)/$$f.tmp $(DESTDIR)$(SLEEPDIR)/$$f; \
+	  done; \
+	fi
 	@if [ -d $(DESTDIR)$(APACHE_CONF_DIR) ]; then \
 	  $(INSTALL) -d $(DESTDIR)$(CGIDIR); \
 	  echo "  web/net-mgr-web.cgi → $(DESTDIR)$(CGIDIR)/net-mgr-web.cgi"; \
@@ -809,6 +824,7 @@ uninstall:
 	-@rmdir $(DESTDIR)$(PREFIX)/lib/net-mgr 2>/dev/null || true
 	@for f in $(LIBS);  do rm -fv $(DESTDIR)$(PERL5DIR)/$$f; done
 	@for f in $(UNITS); do rm -fv $(DESTDIR)$(UNITDIR)/$$f; done
+	@for f in $(SLEEPHOOKS); do rm -fv $(DESTDIR)$(SLEEPDIR)/$$f; done
 	@for f in $(MAN1S); do rm -fv $(DESTDIR)$(MANDIR)/man1/$$f; done
 	@for f in $(MAN7S); do rm -fv $(DESTDIR)$(MANDIR)/man7/$$f; done
 	@rm -fv $(DESTDIR)$(CGIDIR)/net-mgr-web.cgi 2>/dev/null || true

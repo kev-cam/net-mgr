@@ -1,0 +1,948 @@
+#!/usr/bin/perl
+# net-suspend — make sure this machine can be woken over the network, then put
+# it to sleep.
+#
+#   net-suspend                   enable Wake-on-LAN, then suspend
+#   net-suspend --check           what could wake it, change nothing
+#   net-suspend --wake-at 07:00   also wake by RTC alarm
+#   net-suspend --last            what woke it last time
+#
+# Before sleeping, for each wired NIC that can wake on a magic packet (or just
+# --iface ones): `ethtool -s IF wol g`, read back to confirm, and set
+# power/wakeup=enabled on the NIC and every device above it — a USB NIC's wake
+# signal has to pass its hub and controller, a PCI NIC's its bridge, and
+# `Wake-on: g` alone is not enough when one of those is disabled (ax88179, for
+# one, records the Wake-on setting but never enables its own USB wakeup).
+# Order matters: NetworkManager leaves a NIC configured through sleep only if
+# its Wake-on is already enabled when sleep is requested, so this happens
+# before systemctl is asked, not in the sleep hook.
+#
+# It will not strand the machine: with no linked NIC armed and no RTC alarm it
+# does not sleep, even with --force (that takes --allow-no-wake). Nor will it
+# cut into MythTV: while a local backend records, transcodes, flags, runs jobs
+# or has a recording due within the preroll, it does not sleep without
+# --force; and it sets an RTC alarm for the next scheduled recording — a
+# recording whose alarm cannot be set is a reason not to sleep, not a warning.
+#
+# A systemd-sleep hook (installed with net-mgr) works at the edge of sleep,
+# and only for sleeps net-suspend started moments before:
+#   pre   re-assert Wake-on in case a driver reset it, snapshot /sys/class/wakeup;
+#   post  compare the snapshot — which NIC, the RTC, or a button woke it —
+#         record that for --last and the journal, and leave the RTC alarm set
+#         for the next MythTV recording, whatever woke the machine.
+#
+# Run over ssh (also under sudo, which hides SSH_CONNECTION: logind still
+# knows the session is remote), it sleeps a few seconds after returning so the
+# session ends cleanly instead of hanging. Wake it with `net-wakeup HOST`
+# from a net-mgr host on one of its networks.
+
+use strict;
+use warnings;
+use Getopt::Long qw(:config no_ignore_case bundling);
+use File::Path qw(make_path);
+use File::Basename qw(basename dirname);
+use HTTP::Tiny;
+use JSON::PP ();
+use POSIX ();
+use Cwd qw(abs_path);
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use NetMgr::Wol ();
+
+my $RUN      = '/run/net-suspend';
+my $ARMED    = "$RUN/armed";
+my $PRE_SNAP = "$RUN/pre-wakeup";
+my $LAST     = '/var/lib/net-mgr/net-suspend.last';
+my $RTC      = '/sys/class/rtc/rtc0';
+my $MYTH_API = 'http://127.0.0.1:6544';
+my $MYTH_FE  = 'http://127.0.0.1:6547';
+my $SELF     = abs_path($0) // $0;
+my $STALE    = 600;     # armed state not followed by a sleep within this is not ours
+my $MIN_LEAD = 60;      # an alarm must be at least this far past the moment of sleep
+my @HOOKS    = map { "$_/net-suspend" }
+               '/usr/lib/systemd/system-sleep', '/lib/systemd/system-sleep';
+
+my %MODES = (
+    suspend   => { verb => 'suspend',      can => 'CanSuspend',     inhibit => 'sleep',    state => [qw(mem freeze)] },
+    hibernate => { verb => 'hibernate',    can => 'CanHibernate',   inhibit => 'sleep',    state => ['disk'] },
+    hybrid    => { verb => 'hybrid-sleep', can => 'CanHybridSleep', inhibit => 'sleep',    state => ['disk'] },
+    poweroff  => { verb => 'poweroff',     can => 'CanPowerOff',    inhibit => 'shutdown', state => [] },
+);
+
+my %o = (iface => [], preroll => '10m');
+GetOptions(\%o,
+    'check', 'last', 'iface|i=s@', 'hibernate', 'hybrid', 'poweroff',
+    'wake-after=s', 'wake-at=s', 'no-mythtv', 'preroll=s', 'delay=i',
+    'force|f', 'allow-no-wake', 'dry-run|n', 'quiet|q', 'help|h',
+    'sleep-hook=s', 'go=s', 'token=s',
+) or do { print STDERR usage(); exit 2 };
+if ($o{help}) { print usage(); exit 0 }
+# A stray word is an error, not ignored: `net-suspend check` must not suspend.
+if (@ARGV > (defined $o{'sleep-hook'} ? 1 : 0)) {
+    print STDERR "net-suspend: unexpected argument '$ARGV[-1]'\n\n", usage();
+    exit 2;
+}
+
+sub usage {
+    return <<'EOT';
+net-suspend — enable Wake-on-LAN, then put this machine to sleep.
+
+Usage:
+  net-suspend [options]          enable WOL on the wired NICs, then suspend
+  net-suspend --check            report what could wake it; change nothing
+  net-suspend --last             what woke it after the last net-suspend
+
+Options:
+  -i, --iface IF        only this NIC (repeatable; default: every wired NIC
+                        that supports magic-packet wake)
+  --hibernate           hibernate instead of suspend
+  --hybrid              hybrid-sleep (suspend, with a hibernation image)
+  --poweroff            power off (PCI NICs only, and only if the firmware
+                        powers on from PCIe wake)
+  --wake-after DUR      also wake by RTC alarm after DUR (90m, 2h, 1h30m, 8h)
+  --wake-at TIME        also wake by RTC alarm at TIME (07:00, '2026-12-24 07:00')
+  --no-mythtv           don't consult a local MythTV backend: no busy check
+                        and no wake alarm for the next recording
+  --preroll DUR         wake this long before the next MythTV recording (10m;
+                        mythbackend can take ~5m after a resume to notice)
+  --delay SECS          wait before sleeping (default 0; 3 when run over ssh)
+  -f, --force           sleep even if MythTV is busy or cannot be asked, an
+                        inhibitor blocks, logind says not now, or an RTC
+                        alarm cannot be set
+  --allow-no-wake       sleep even if nothing could wake the machine
+  -n, --dry-run         show what would be done
+  -q, --quiet           only errors (and, with -n, the plan)
+
+Exit: 0 done (or ready, for --check); 1 refused or failed; 2 usage;
+      3 (--check only) could be woken, but a run would refuse.
+Wake it from another host on its LAN with:  net-wakeup <this host's name>
+Needs root (except --last).
+EOT
+}
+
+# ---------------------------------------------------------------- helpers
+
+sub die_msg { print STDERR "net-suspend: $_[0]\n"; exit($_[1] // 1) }
+sub say_    { print @_, "\n" unless $o{quiet} }
+
+sub have { my $p = `sh -c 'command -v $_[0]' 2>/dev/null`; chomp $p; length $p ? $p : undef }
+
+# Run a command without a shell -> (output incl. stderr, exit code, signal).
+sub capture {
+    my @cmd = @_;
+    my $pid = open(my $fh, '-|') // die_msg("fork: $!");
+    if (!$pid) {
+        open STDERR, '>&', \*STDOUT;
+        exec { $cmd[0] } @cmd or exit 127;
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close $fh;
+    my $st = $?;
+    return ($out, $st >> 8, $st & 127);
+}
+
+sub slurp {
+    my ($p) = @_;
+    open my $fh, '<', $p or return undef;
+    local $/;
+    my $s = <$fh>;
+    close $fh;
+    return $s;
+}
+
+sub line1 { my $s = slurp($_[0]); return undef unless defined $s; $s =~ s/\s+\z//; $s }
+
+sub spew {
+    my ($p, $content, $mode) = @_;
+    my $tmp = "$p.tmp.$$";
+    open my $fh, '>', $tmp or return 0;
+    print $fh $content;
+    close $fh or return 0;
+    chmod $mode // 0644, $tmp;
+    return rename $tmp, $p;
+}
+
+sub write_sys {
+    my ($p, $v) = @_;
+    open my $fh, '>', $p or return 0;
+    my $ok = print $fh $v;
+    close $fh or $ok = 0;
+    return $ok;
+}
+
+sub logj { system('logger', '-t', 'net-suspend', '--', $_[0]) if have('logger') }
+
+sub fmt_time { POSIX::strftime('%a %b %e %H:%M %Z', localtime $_[0]) }
+
+sub fmt_dur {
+    my ($s) = @_;
+    return sprintf('%ds', $s) if $s < 120;
+    return sprintf('%dm', $s / 60 + .5) if $s < 7200;
+    return sprintf('%dh%02dm', $s / 3600, ($s % 3600) / 60) if $s < 172800;
+    return sprintf('%.1fd', $s / 86400);
+}
+
+sub short_dev { (my $d = $_[0]) =~ s{\A.*/}{}; $d }
+
+# ---------------------------------------------------------------- dispatch
+
+if (defined $o{'sleep-hook'}) { exit sleep_hook($o{'sleep-hook'}, $ARGV[0] // '') }
+if (defined $o{go})           { exit go($o{go}, $o{token} // '') }
+if ($o{last})                 { exit show_last() }
+die_msg("needs root: sudo net-suspend ...") unless $> == 0;
+exit main();
+
+# ---------------------------------------------------------------- NICs
+
+sub nics {
+    my @n;
+    opendir my $dh, '/sys/class/net' or return ();
+    for my $if (sort readdir $dh) {
+        next if $if =~ /\A\./ || $if eq 'lo';
+        my $base = "/sys/class/net/$if";
+        next unless -e "$base/device";                       # virtual: bridge, tun, veth ...
+        next if -e "$base/wireless" || -e "$base/phy80211";  # WoWLAN is another story
+        next unless (line1("$base/type") // '') eq '1';      # ARPHRD_ETHER
+        my $dev = abs_path("$base/device") // next;
+        my ($eo) = capture('ethtool', $if);
+        my $e = NetMgr::Wol::parse_ethtool($eo);
+        my ($ao) = capture('ip', '-4', '-o', 'addr', 'show', 'dev', $if);
+        my @addr;
+        while ($ao =~ /\binet\s+(\S+)(?:\s+brd\s+(\S+))?/g) { push @addr, [ $1, $2 ] }
+        push @n, {
+            name     => $if,
+            mac      => line1("$base/address") // '?',
+            dev      => $dev,
+            usb      => NetMgr::Wol::is_usb_dev($dev),
+            carrier  => (line1("$base/carrier") // '0') eq '1',
+            supports => $e->{supports} // '',
+            wol      => $e->{wol} // '',
+            addr     => \@addr,
+        };
+    }
+    closedir $dh;
+    return @n;
+}
+
+# Devices on the NIC's wake path, and whether each is enabled.
+sub wake_path {
+    my ($dev) = @_;
+    return map { { dir => $_, state => line1("$_/power/wakeup") } }
+           grep { -e "$_/power/wakeup" } NetMgr::Wol::wake_chain($dev);
+}
+
+# ---------------------------------------------------------------- logind
+
+sub login1 {
+    my (@args) = @_;
+    return undef unless have('busctl');
+    my ($out, $rc) = capture('busctl', '--system', @args[0 .. $#args - 1], 'call',
+                             'org.freedesktop.login1', '/org/freedesktop/login1',
+                             'org.freedesktop.login1.Manager', $args[-1]);
+    return $rc ? undef : $out;
+}
+
+sub logind_can {
+    my $out = login1($_[0]) // return undef;
+    return $out =~ /"(\w+)"/ ? $1 : undef;
+}
+
+sub inhibitors {
+    my $out = login1('--json=short', 'ListInhibitors') // return ();
+    my $d = eval { JSON::PP->new->decode($out) } or return ();
+    return NetMgr::Wol::parse_inhibitors($d);
+}
+
+# The logind session this runs in. sudo keeps the cgroup even where it drops
+# SSH_CONNECTION and XDG_SESSION_ID.
+sub my_session {
+    my $cg = slurp('/proc/self/cgroup') // '';
+    return $1 if $cg =~ m{/session-([^/.]+)\.scope};
+    return $ENV{XDG_SESSION_ID};
+}
+
+sub session_props {
+    my ($id) = @_;
+    my ($p) = capture('loginctl', 'show-session', $id, '-p', 'Name', '-p', 'Class', '-p', 'Type',
+                      '-p', 'Remote', '-p', 'Active', '-p', 'Seat', '-p', 'RemoteHost');
+    return map { /\A(\w+)=(.*)\z/ ? ($1 => $2) : () } split /\n/, $p;
+}
+
+sub remote_caller {
+    return 1 if $ENV{SSH_CONNECTION} || $ENV{SSH_CLIENT};
+    my $s = my_session() // return 0;
+    return 0 unless have('loginctl');
+    my %p = session_props($s);
+    return ($p{Remote} // '') eq 'yes' ? 1 : 0;
+}
+
+# Logged-in sessions other than this one, so nobody is put to sleep unawares.
+# Shown, never a reason to refuse: a desktop's IdleHint is often never set.
+sub other_sessions {
+    return () unless have('loginctl');
+    my $mine = my_session() // '';
+    my ($out) = capture('loginctl', 'list-sessions', '--no-legend', '--no-pager');
+    my @s;
+    for (split /\n/, $out) {
+        my ($id) = split ' ';
+        next if !defined $id || $id eq $mine;
+        my %p = session_props($id);
+        push @s, \%p if ($p{Class} // '') eq 'user';
+    }
+    return @s;
+}
+
+sub hook_installed { return (grep { -x } @HOOKS)[0] }
+
+# ---------------------------------------------------------------- MythTV
+
+my $http;     # made on first use: file-scope code below the dispatch never runs
+
+sub http_json {
+    my ($url) = @_;
+    $http //= HTTP::Tiny->new(timeout => 5, default_headers => { Accept => 'application/json' });
+    my $r = $http->get($url);
+    return undef unless $r->{success};
+    # Decoded as bytes, so titles go back out as the UTF-8 they came in as.
+    return eval { JSON::PP->new->decode($r->{content}) };
+}
+
+sub myth_setting {
+    my ($key, $host) = @_;
+    for my $h ($host, '_GLOBAL_') {
+        my $d = http_json("$MYTH_API/Myth/GetSetting?HostName=$h&Key=$key") or next;
+        my $v = ref $d eq 'HASH' ? ($d->{String} // $d->{Value}) : undef;
+        return $v if defined $v && length $v;
+    }
+    return '';
+}
+
+# -> { present, block => [...], notes => [...], next => {start,end,title}, daily => [[t, why]] }
+sub mythtv {
+    my ($now, $host) = @_;
+    my %m = (block => [], notes => [], daily => []);
+    my ($pg) = capture('pgrep', '-x', 'mythbackend');
+    unless ($pg =~ /\d/) {
+        my ($en) = capture('systemctl', 'is-enabled', 'mythtv-backend');
+        push @{ $m{notes} }, 'MythTV: mythbackend is not running — no wake alarm for recordings'
+            if $en =~ /\Aenabled/;
+        return \%m;
+    }
+    $m{present} = 1;
+
+    my $status = http_json("$MYTH_API/Status/GetBackendStatus");
+    my $up     = http_json("$MYTH_API/Dvr/GetUpcomingList");
+    if (!$status && !$up) {
+        push @{ $m{block} }, "MythTV: mythbackend runs but its API ($MYTH_API) does not answer"
+            . " — cannot tell whether it is recording";
+    } else {
+        my ($busy, $notes) = NetMgr::Wol::myth_encoders($status);
+        push @{ $m{block} }, map { "MythTV: $_" } @$busy;
+        push @{ $m{notes} }, map { "MythTV: $_" } @$notes;
+        my $progs = NetMgr::Wol::myth_programs($up, $status);
+        if (!$progs) {
+            push @{ $m{block} }, 'MythTV: cannot read the recording schedule — would sleep'
+                . ' without a wake alarm for the next recording';
+        } else {
+            my ($rec_now, $next) = NetMgr::Wol::myth_upcoming($progs, $now);
+            push @{ $m{block} }, "MythTV: recording now: $_->{title} (until " . fmt_time($_->{end}) . ")"
+                for @$rec_now;
+            $m{next} = $next;
+        }
+    }
+    # Jobs, a shutdown lock, guide grabbing: what MythTV's own idle shutdown
+    # asks before it powers down.
+    if (have('mythshutdown')) {
+        my ($out, $rc, $sig) = capture('mythshutdown', '--status', '1');
+        my ($b, $n) = NetMgr::Wol::myth_status_reasons($rc, $sig, $out);
+        push @{ $m{block} }, map { "MythTV: $_" } @$b;
+        push @{ $m{notes} }, map { "MythTV: $_" } @$n;
+    }
+    # Daily wake periods (mythtv-setup > Shutdown/Wakeup): wake for their start.
+    for my $i (1, 2) {
+        my $s = myth_setting("DailyWakeupStartPeriod$i", $host);
+        my $e = myth_setting("DailyWakeupEndPeriod$i", $host);
+        next unless $s =~ /\A\d{1,2}:\d\d\z/ && $s ne $e;
+        my $t = NetMgr::Wol::parse_clock($s, $now) // next;
+        push @{ $m{daily} }, [ $t, "MythTV: daily wake period $s" ];
+    }
+    # Clients of the backend from elsewhere (frontends, Kodi): an idle one
+    # holds the connection too, so this is shown, not a reason to refuse.
+    my ($ss) = capture('ss', '-Htn', 'state', 'established', '( sport = :6543 )');
+    my %peer;
+    for (split /\n/, $ss) {
+        my $p = (split ' ')[3] // next;
+        $p =~ s/:\d+\z//; $p =~ s/\A\[(?:::ffff:)?(.*)\]\z/$1/;
+        $peer{$p} = 1 unless $p =~ /\A(?:127\.|::1\z)/;
+    }
+    push @{ $m{notes} }, "MythTV: client connected from " . join(', ', sort keys %peer)
+        . " — it may be watching something" if %peer;
+    # A local frontend in the middle of something.
+    if (my $fe = http_json("$MYTH_FE/Frontend/GetStatus")) {
+        my $st = eval { $fe->{FrontendStatus}{State}{state} };
+        push @{ $m{block} }, "MythTV: the frontend is busy ($st)"
+            if defined $st && $st !~ /\Aidle/i;
+    }
+    return \%m;
+}
+
+# ---------------------------------------------------------------- RTC
+
+sub rtc_now { line1("$RTC/since_epoch") }
+
+# Pending alarm -> (system time, raw value), or ().
+sub rtc_pending {
+    my $v = line1("$RTC/wakealarm") // return ();
+    return () unless $v =~ /\A\d+\z/;
+    my $r = rtc_now() // return ();
+    return (NetMgr::Wol::rtc_alarm_time($v, $r, time), $v);
+}
+
+sub rtc_set {
+    my ($epoch) = @_;
+    my $rtc_now = rtc_now() // return (undef, "no $RTC/since_epoch");
+    my $v = NetMgr::Wol::rtc_alarm_value($epoch, $rtc_now, time);
+    write_sys("$RTC/wakealarm", "0\n");
+    write_sys("$RTC/wakealarm", "$v\n") or return (undef, "write $RTC/wakealarm: $!");
+    my $back = line1("$RTC/wakealarm") // '';
+    return (undef, "RTC did not take the alarm (read back '$back')") unless $back eq $v;
+    return ($v, undef);
+}
+
+# Try TARGET, then just inside common RTC range limits -> (time set, value,
+# error, restored). Setting an alarm clears the one before it, so when every
+# attempt fails PREV (the raw value that was pending) is written back;
+# restored says whether that worked.
+sub rtc_set_best {
+    my ($target, $prev) = @_;
+    my $err;
+    for my $t (NetMgr::Wol::alarm_attempts($target, time)) {
+        my ($v, $e) = rtc_set($t);
+        return ($t, $v, undef, 0) if defined $v;
+        $err //= $e;
+    }
+    my $restored = 0;
+    if (defined $prev && length $prev) {
+        write_sys("$RTC/wakealarm", "0\n");
+        write_sys("$RTC/wakealarm", "$prev\n");
+        $restored = (line1("$RTC/wakealarm") // '') eq $prev ? 1 : 0;
+    }
+    return (undef, undef, $err, $restored);
+}
+
+# Put back an alarm that ours replaced, if it is still ahead.
+sub rtc_restore {
+    my ($st) = @_;
+    return unless $st->{ext_rtc} && ($st->{ext_alarm} // 0) > time + $MIN_LEAD;
+    my $cur = line1("$RTC/wakealarm") // '';
+    return if length $cur && $cur ne ($st->{alarm_rtc} // '');
+    write_sys("$RTC/wakealarm", "0\n");
+    write_sys("$RTC/wakealarm", "$st->{ext_rtc}\n");
+}
+
+# Clear the alarm only if it is still ours: something else may have set one since.
+sub rtc_clear_if {
+    my ($v) = @_;
+    return unless defined $v && length $v;
+    my $cur = line1("$RTC/wakealarm") // '';
+    write_sys("$RTC/wakealarm", "0\n") if $cur eq $v;
+}
+
+# ---------------------------------------------------------------- main
+
+sub main {
+    my @mode = grep { $o{$_} } qw(hibernate hybrid poweroff);
+    die_msg("pick one of --hibernate, --hybrid, --poweroff", 2) if @mode > 1;
+    my $mode = $mode[0] // 'suspend';
+    my $M = $MODES{$mode};
+    my $host = (split /\./, (`hostname` =~ s/\s+//gr))[0];
+    my $now = time;
+    die_msg("ethtool is needed: apt install ethtool") unless have('ethtool');
+    my $delay = $o{delay} // (remote_caller() ? 3 : 0);
+    die_msg("--delay must be 0 or more", 2) if $delay < 0;
+    my $sleep_at = $now + $delay;
+
+    # Can logind do it at all? (Without busctl, judge by the kernel.)
+    my $can = logind_can($M->{can});
+    unless (defined $can) {
+        my $states = line1('/sys/power/state') // '';
+        $can = 'na' if @{ $M->{state} } && !grep { $states =~ /\b$_\b/ } @{ $M->{state} };
+    }
+    my ($sleep_kind) = (line1('/sys/power/mem_sleep') // '') =~ /\[(\w+)\]/;
+
+    # NICs.
+    my @all = nics();
+    my %want = map { $_ => 1 } @{ $o{iface} };
+    for my $w (sort keys %want) {
+        die_msg("no wired NIC '$w' (have: " . join(' ', map { $_->{name} } @all) . ")")
+            unless grep { $_->{name} eq $w } @all;
+    }
+    my $acpi = NetMgr::Wol::parse_acpi_wakeup(slurp('/proc/acpi/wakeup'));
+    my @cand = %want ? grep { $want{$_->{name}} } @all : @all;
+    for my $n (@cand) {
+        $n->{target} = NetMgr::Wol::wol_target($n->{supports}, $n->{wol});
+        $n->{nowake} = 'no magic-packet wake' unless defined $n->{target};
+        $n->{nowake} //= 'USB: no wake from poweroff' if $mode eq 'poweroff' && $n->{usb};
+        $n->{path} = [ wake_path($n->{dev}) ];
+        $n->{acpi} = NetMgr::Wol::acpi_entry_for($acpi, $n->{dev});
+    }
+    for my $n (grep { $want{$_->{name}} && $_->{nowake} } @cand) {
+        die_msg("$n->{name} cannot wake this machine" . ($mode eq 'poweroff' ? ' from poweroff' : '')
+            . ": $n->{nowake} (Supports Wake-on: " . ($n->{supports} || 'none') . ")");
+    }
+    my @use = grep { !$_->{nowake} } @cand;
+    my @linked = grep { $_->{carrier} } @use;
+
+    # Alarms: asked for, MythTV's, and one already set by someone else.
+    my (@user, @myth_alarm, @alarm_errors, @notes);
+    if (defined $o{'wake-after'}) {
+        my $s = NetMgr::Wol::parse_duration($o{'wake-after'})
+            // die_msg("--wake-after '$o{'wake-after'}': want e.g. 90m, 2h, 1h30m", 2);
+        push @user, [ $now + $s, "--wake-after $o{'wake-after'}" ];
+    }
+    if (defined $o{'wake-at'}) {
+        my $t = NetMgr::Wol::parse_clock($o{'wake-at'}, $now)
+            // die_msg("--wake-at '$o{'wake-at'}': want HH:MM or 'YYYY-MM-DD HH:MM' (a time that exists)", 2);
+        push @user, [ $t, "--wake-at $o{'wake-at'}" ];
+    }
+    for my $u (@user) {
+        die_msg("$u->[1] is too soon: the alarm must be at least ${MIN_LEAD}s after the sleep"
+            . ($delay ? " (in ${delay}s)" : ''), 2) if $u->[0] < $sleep_at + $MIN_LEAD;
+    }
+    my $preroll = NetMgr::Wol::parse_duration($o{preroll})
+        // die_msg("--preroll '$o{preroll}': want e.g. 10m", 2);
+    my $myth = { block => [], notes => [], daily => [] };
+    if ($o{'no-mythtv'}) {
+        my ($pg) = capture('pgrep', '-x', 'mythbackend');
+        push @notes, 'MythTV not consulted (--no-mythtv): no busy check, no wake alarm for recordings'
+            if $pg =~ /\d/;
+    } else {
+        $myth = mythtv($now, $host);
+        if (my $nx = $myth->{next}) {
+            my $at = $nx->{start} - $preroll;
+            if ($at < $sleep_at + $MIN_LEAD) {
+                push @{ $myth->{block} }, "MythTV: next recording starts " . fmt_time($nx->{start})
+                    . " ($nx->{title}), within the $o{preroll} preroll";
+                # If forced anyway, wake as soon as an alarm can: late beats never,
+                # and it keeps myth_alarm for the hook to carry forward.
+                push @myth_alarm, [ $sleep_at + $MIN_LEAD, "MythTV: $nx->{title} at "
+                    . fmt_time($nx->{start}) . " (late: inside the preroll)" ]
+                    if $nx->{end} > $sleep_at + $MIN_LEAD;
+            } else {
+                push @myth_alarm, [ $at, "MythTV: $nx->{title} at " . fmt_time($nx->{start}) ];
+            }
+        }
+        push @myth_alarm, grep { $_->[0] >= $sleep_at + $MIN_LEAD } @{ $myth->{daily} };
+        push @notes, "--preroll $o{preroll} is short: mythbackend can take ~5m after a resume"
+            . " to notice a due recording" if $myth->{present} && $preroll < 360;
+    }
+    my $user_alarm = NetMgr::Wol::earliest(@user);
+    my $myth_next  = NetMgr::Wol::earliest(@myth_alarm);
+    my $ours       = NetMgr::Wol::earliest(@user, @myth_alarm);
+    my $have_rtc   = -e "$RTC/wakealarm";
+    my ($ext_t, $ext_v) = $have_rtc ? rtc_pending() : ();
+    # Our own MythTV alarm, left pending by the last wake, is not someone
+    # else's: let it be rewritten (and owned) rather than kept as foreign.
+    ($ext_t, $ext_v) = () if defined $ext_t && $myth_next && abs($ext_t - $myth_next->[0]) <= 2;
+    my $existing   = defined $ext_t && $ext_t >= $sleep_at + $MIN_LEAD
+                   ? [ $ext_t, 'an RTC alarm already set' ] : undef;
+    if ($ours && !$have_rtc) {
+        push @alarm_errors, "no $RTC/wakealarm: cannot set the RTC alarm ($ours->[1])";
+        $ours = $user_alarm = $myth_next = undef;
+    }
+    # The alarm that will be pending while asleep.
+    my $alarm = NetMgr::Wol::earliest($ours, $existing);
+    push @notes, "an RTC alarm is already set for " . fmt_time($existing->[0])
+        . ($ours && $ours->[0] < $existing->[0] ? '; ours comes first, and it is put back afterwards'
+                                                : '; kept, it comes first') if $existing;
+    my $rtc_wake = line1("$RTC/device/power/wakeup");
+    push @notes, "the RTC's wakeup is $rtc_wake (a run enables it)"
+        if $alarm && defined $rtc_wake && $rtc_wake ne 'enabled';
+
+    # Inhibitors that would make logind refuse.
+    my @blockers = map { $_->{who} . (length($_->{why} // '') ? " ($_->{why})" : '') }
+                   NetMgr::Wol::blocking_inhibitors($M->{inhibit}, inhibitors());
+    my @sessions = other_sessions();
+    push @notes, "the sleep hook is not installed (make install): Wake-on is not re-asserted at"
+        . " sleep and --last will not record this wake" unless hook_installed();
+    if ($mode eq 'poweroff') {
+        for my $n (grep { $_->{acpi} && $_->{acpi}{sstate} ne 'S5' } @use) {
+            push @notes, "ACPI lists $n->{name}'s wake ($n->{acpi}{name}) as $n->{acpi}{sstate}:"
+                . " waking from poweroff depends on the firmware's power-on-by-PCIe setting";
+        }
+        push @notes, 'an RTC alarm is lost if something else powers the machine on first' if $alarm;
+    }
+
+    # ---- report
+    report($host, $mode, $can, $sleep_kind, \@cand, $myth, $alarm, \@blockers, \@sessions,
+           [ @notes, @{ $myth->{notes} } ]) unless $o{quiet} && !$o{check};
+
+    my ($hard, $soft) = NetMgr::Wol::sleep_refusals(
+        mode => $mode, can => $can, wakeable => (@linked || $alarm) ? 1 : 0,
+        allow_no_wake => $o{'allow-no-wake'}, myth => $myth->{block},
+        alarm_errors => \@alarm_errors, blockers => \@blockers);
+    return check_verdict(\@linked, $alarm, $hard, $soft) if $o{check};
+
+    if (@$hard || (@$soft && !$o{force})) {
+        print STDERR "net-suspend: not sleeping:\n", map { "  - $_\n" } @$hard, @$soft;
+        print STDERR "  (--force would override: " . join('; ', @$soft) . ")\n" if @$soft && !@$hard;
+        return 1;
+    }
+    print "net-suspend: forcing past: ", join('; ', @$soft), "\n" if @$soft;
+
+    if ($o{'dry-run'}) {
+        print "dry run: would set Wake-on $_->{target} on $_->{name}\n" for @use;
+        for my $n (@use) {
+            print "dry run: would enable wakeup on ", short_dev($_->{dir}), "\n"
+                for grep { ($_->{state} // '') ne 'enabled' } @{ $n->{path} };
+        }
+        print "dry run: would set the RTC alarm for ", fmt_time($ours->[0]), " ($ours->[1])\n"
+            if $ours && (!$existing || $ours->[0] < $existing->[0]);
+        print "dry run: would $M->{verb}", ($delay ? " in ${delay}s" : ''), "\n";
+        return 0;
+    }
+
+    # ---- arm. Wake-on first: NetworkManager decides at the sleep request
+    # whether to leave a NIC up, by whether Wake-on is enabled on it then.
+    for my $n (@use) {
+        my ($out, $rc) = capture('ethtool', '-s', $n->{name}, 'wol', $n->{target});
+        my ($eo) = capture('ethtool', $n->{name});
+        my $now_wol = NetMgr::Wol::parse_ethtool($eo)->{wol} // '';
+        if ($rc || $now_wol !~ /g/) {
+            print STDERR "net-suspend: $n->{name}: Wake-on stayed '$now_wol'"
+                . ($rc ? " ($out)" : '') . "\n";
+            $n->{failed} = 1;
+            next;
+        }
+        for my $p (@{ $n->{path} }) {
+            next if ($p->{state} // '') eq 'enabled';
+            if (write_sys("$p->{dir}/power/wakeup", "enabled\n")) {
+                say_("  wakeup enabled on " . short_dev($p->{dir}) . " (on $n->{name}'s path)");
+            } else {
+                print STDERR "net-suspend: $n->{name}: cannot enable wakeup on $p->{dir}: $!\n";
+                $n->{failed} = 1;
+            }
+        }
+    }
+    my @armed = grep { !$_->{failed} && $_->{carrier} } @use;
+
+    # The RTC: program ours unless an earlier alarm is already pending.
+    my %st;
+    if ($ours && (!$existing || $ours->[0] < $existing->[0])) {
+        my ($t, $v, $err, $restored) = rtc_set_best($ours->[0], $ext_v);
+        if (!defined $v) {
+            my $why = "cannot set the RTC alarm for $ours->[1]: $err";
+            unless ($o{force}) { print STDERR "net-suspend: not sleeping: $why\n"; return 1 }
+            print STDERR "net-suspend: forcing past: $why\n";
+            $alarm = $restored ? $existing : undef;
+        } else {
+            say_("  RTC alarm clamped to " . fmt_time($t) . " (the RTC's range); wanted "
+                . fmt_time($ours->[0])) if $t != $ours->[0];
+            $alarm = [ $t, $ours->[1] ];
+            @st{qw(alarm_rtc alarm_ours)} = ($v, 1);
+            @st{qw(ext_alarm ext_rtc)} = ($ext_t, $ext_v) if $existing;    # replaced: put back later
+        }
+    }
+    if ($alarm) {
+        my $w = "$RTC/device/power/wakeup";
+        if (-e $w && (line1($w) // '') ne 'enabled' && !write_sys($w, "enabled\n")) {
+            my $why = "cannot enable wakeup on the RTC ($w): $!";
+            unless ($o{force}) {
+                rtc_clear_if($st{alarm_rtc});
+                rtc_restore({ %st, ext_alarm => $ext_t, ext_rtc => $ext_v });
+                print STDERR "net-suspend: not sleeping: $why\n";
+                return 1;
+            }
+            print STDERR "net-suspend: forcing past: $why\n";
+            $alarm = undef;      # it may not wake the machine: not counted below
+        }
+    }
+    if (!@armed && !$alarm && !$o{'allow-no-wake'}) {
+        rtc_clear_if($st{alarm_rtc});
+        rtc_restore(\%st);
+        print STDERR "net-suspend: not sleeping: Wake-on-LAN could not be enabled on any linked NIC"
+            . " and no RTC alarm is set\n";
+        return 1;
+    }
+
+    my $token = sprintf '%d-%d', $$, $now;
+    %st = (%st,
+        mode       => $mode,
+        armed_at   => $now,
+        token      => $token,
+        host       => $host,
+        delay      => $delay,
+        ifaces     => join(' ', map { "$_->{name}=$_->{target}" } grep { !$_->{failed} } @use),
+        alarm      => $alarm ? $alarm->[0] : undef,
+        alarm_why  => $alarm ? $alarm->[1] : undef,
+        myth_alarm => $myth_next ? $myth_next->[0] : undef,
+        myth_why   => $myth_next ? $myth_next->[1] : undef,
+        mythtv     => ($o{'no-mythtv'} ? 0 : 1),
+    );
+    $st{"dev.$_->{name}"} = $_->{dev} for @use;
+    make_path($RUN, { mode => 0755 });
+    unless (spew($ARMED, NetMgr::Wol::format_kv(\%st))) {
+        my $e = $!;
+        rtc_clear_if($st{alarm_rtc});
+        rtc_restore(\%st);
+        die_msg("write $ARMED: $e");
+    }
+
+    # ---- tell
+    my @via = map {
+        my $n = $_;
+        "$n->{name} $n->{mac}" . (@{ $n->{addr} } ? ' on ' . join(', ', map { $_->[0] } @{ $n->{addr} }) : '')
+    } @armed;
+    # The NIC this session arrives on: by routing to its peer, which works
+    # under sudo too (SSH_CONNECTION gone; logind still has RemoteHost).
+    my $peer = (split ' ', $ENV{SSH_CONNECTION} // $ENV{SSH_CLIENT} // '')[0];
+    if (!$peer && (my $sid = my_session())) { my %p = session_props($sid); $peer = $p{RemoteHost} }
+    if ($peer && $peer =~ /\A[\d.]+\z/) {
+        my ($ro) = capture('ip', '-4', 'route', 'get', $peer);
+        my ($dev) = $ro =~ /\bdev\s+(\S+)/;
+        print STDERR "net-suspend: WARNING: this session arrives on $dev, which is NOT armed"
+            . " for Wake-on-LAN — wake it on another network or by its RTC alarm\n"
+            if $dev && (grep { $_->{name} eq $dev } @all) && !grep { $_->{name} eq $dev } @armed;
+    }
+    say_("net-suspend: $host will $M->{verb}" . ($delay ? " in ${delay}s" : ' now'));
+    say_(@via ? "  wakeable by Wake-on-LAN via: " . join('; ', @via)
+              : "  Wake-on-LAN is NOT armed");
+    say_("  RTC alarm: " . fmt_time($alarm->[0]) . " ($alarm->[1])") if $alarm;
+    say_("  wake it with: net-wakeup $host") if @via;
+    logj("$M->{verb} via net-suspend; WOL: " . (join('; ', @via) || 'none')
+        . ($alarm ? "; RTC alarm " . fmt_time($alarm->[0]) . " ($alarm->[1])" : ''));
+
+    if ($mode eq 'poweroff') {
+        # No resume hook runs after a power-off; say so in --last now.
+        make_path(dirname($LAST));
+        spew($LAST, NetMgr::Wol::format_kv({ kind => 'poweroff', slept_at => $now,
+            woke_by => 'not recorded (power-off: no resume hook)', ifaces => $st{ifaces},
+            alarm => $st{alarm}, alarm_why => $st{alarm_why} }));
+    }
+
+    if ($delay > 0) {
+        my @run = ('systemd-run', '--quiet', '--collect', "--unit=net-suspend-go-$token",
+                   "--on-active=${delay}s", '--timer-property=AccuracySec=100ms',
+                   $SELF, '--go', $mode, '--token', $token);
+        push @run, '--force' if $o{force};
+        my ($out, $rc) = capture(@run);
+        if ($rc) { disarm(); die_msg("systemd-run failed: $out") }
+        say_("  (if it does not happen: journalctl -t net-suspend)");
+        return 0;
+    }
+    return go($mode, $token);
+}
+
+# The actual sleep: systemctl, so logind tells NetworkManager, MythTV and the
+# desktop first. Only for the arming that scheduled it (the token); on a
+# failure the arming is undone, so a later, unrelated sleep is not taken for
+# ours and the RTC alarm is not left behind.
+sub go {
+    my ($mode, $token) = @_;
+    my $M = $MODES{$mode} or die_msg("bad mode '$mode'", 2);
+    my $st = NetMgr::Wol::parse_kv(slurp($ARMED) // '');
+    unless (length $token && ($st->{token} // '') eq $token) {
+        logj("not sleeping: no arming matches token '$token' (superseded or disarmed)");
+        return 0;
+    }
+    # After a long --delay, ask MythTV again: a recording may have started.
+    if (!$o{force} && $st->{mythtv} && time - ($st->{armed_at} // 0) > 60) {
+        my $m = mythtv(time, $st->{host} // '');
+        if (@{ $m->{block} }) {
+            disarm();
+            logj("not sleeping after the delay: " . join('; ', @{ $m->{block} }));
+            return 1;
+        }
+    }
+    $st->{go_at} = time;
+    unless (spew($ARMED, NetMgr::Wol::format_kv($st))) {
+        disarm();
+        logj("not sleeping: cannot record the sleep in $ARMED: $!");
+        return 1;
+    }
+    my @cmd = ('systemctl', $M->{verb});
+    push @cmd, '--check-inhibitors=no' if $o{force};
+    my ($out, $rc) = capture(@cmd);
+    if ($rc) {
+        $out =~ s/\s+\z//;
+        if ($out =~ /already in progress/i) {
+            logj("systemctl $M->{verb}: $out — leaving the arming for that sleep");
+            return 0;
+        }
+        disarm();
+        logj("systemctl $M->{verb} failed: $out");
+        die_msg("systemctl $M->{verb} failed: $out");
+    }
+    return 0;
+}
+
+sub disarm {
+    my $st = NetMgr::Wol::parse_kv(slurp($ARMED) // '');
+    if ($st->{alarm_ours}) { rtc_clear_if($st->{alarm_rtc}); rtc_restore($st) }
+    unlink $ARMED, $PRE_SNAP;
+}
+
+sub report {
+    my ($host, $mode, $can, $kind, $cand, $myth, $alarm, $blockers, $sessions, $notes) = @_;
+    print "$host: $mode"
+        . ($mode eq 'suspend' && $kind ? " ($kind" . ($kind eq 'deep' ? ', S3' : '') . ")" : '')
+        . (defined $can && $can ne 'yes' ? " — logind: $can" : '') . "\n";
+    if (@$cand) {
+        my $w = 5;
+        for (@$cand) { $w = length $_->{name} if length $_->{name} > $w }
+        printf "  %-*s  %-17s  %-4s  %-7s  %-8s  %s\n", $w, 'NIC', 'MAC', 'LINK', 'WAKE-ON', 'SUPPORTS', 'WAKE PATH';
+        for my $n (@$cand) {
+            my @off = map { short_dev($_->{dir}) } grep { ($_->{state} // '') ne 'enabled' } @{ $n->{path} };
+            printf "  %-*s  %-17s  %-4s  %-7s  %-8s  %s\n", $w, $n->{name}, $n->{mac},
+                ($n->{carrier} ? 'up' : 'down'), ($n->{wol} || '-'), ($n->{supports} || '-'),
+                ($n->{nowake} // (@off ? 'disabled: ' . join(', ', @off) : 'enabled'));
+            printf "  %-*s  %s%s\n", $w, '', $_->[0], ($_->[1] ? " (broadcast $_->[1])" : '')
+                for @{ $n->{addr} };
+            my @x = NetMgr::Wol::wol_extras($n->{target});
+            printf "  %-*s  keeps Wake-on %s, so it also wakes on: %s\n", $w, '', $n->{target}, join(', ', @x)
+                if @x && !$n->{nowake};
+        }
+    } else {
+        print "  no wired NICs\n";
+    }
+    if ($myth->{present}) {
+        print "  MythTV: ", (@{ $myth->{block} } ? 'busy' : 'idle'),
+            ($myth->{next} ? "; next recording " . fmt_time($myth->{next}{start}) . " ($myth->{next}{title})" : ''),
+            "\n";
+        print "    $_\n" for @{ $myth->{block} };
+    }
+    print "  RTC alarm: ", fmt_time($alarm->[0]), " ($alarm->[1])\n" if $alarm;
+    print "  inhibited by: ", join(', ', @$blockers), "\n" if @$blockers;
+    for my $s (@$sessions) {
+        my $where = $s->{Seat} ? "on $s->{Seat}" : ($s->{RemoteHost} ? "from $s->{RemoteHost}" : '');
+        printf "  logged in: %s %s\n", $s->{Name} // '?', $where;
+    }
+    print "  note: $_\n" for @$notes;
+}
+
+sub check_verdict {
+    my ($linked, $alarm, $hard, $soft) = @_;
+    my $wakeable = @$linked || $alarm;
+    print $wakeable
+        ? "  could be woken by: " . join(', ', (map { "a magic packet on $_->{name}" } @$linked),
+                                         ($alarm ? 'the RTC alarm' : ())) . "\n"
+        : "  NOT wakeable: nothing could wake this machine\n";
+    print "  (Wake-on and the wake path are set by a real run, not by --check)\n" if @$linked;
+    print "  a run would refuse:\n", map { "    - $_\n" } @$hard, @$soft if @$hard || @$soft;
+    return !$wakeable ? 1 : (@$hard || @$soft) ? 3 : 0;
+}
+
+# ---------------------------------------------------------------- sleep hook
+
+sub wakeup_snapshot {
+    my %s;
+    opendir my $dh, '/sys/class/wakeup' or return \%s;
+    for my $w (grep { !/\A\./ } readdir $dh) {
+        my $d = "/sys/class/wakeup/$w";
+        my $name = line1("$d/name") // $w;
+        my $dev = abs_path("$d/device") // '';
+        my $phys = -e "$d/device/physical_node" ? (abs_path("$d/device/physical_node") // '') : '';
+        $s{$name} = { event => line1("$d/event_count") // 0, wakeup => line1("$d/wakeup_count") // 0,
+                      device => $dev, physical => $phys };
+    }
+    closedir $dh;
+    return \%s;
+}
+
+sub sleep_hook {
+    my ($phase, $kind) = @_;
+    return 0 unless -e $ARMED;
+    my $st = NetMgr::Wol::parse_kv(slurp($ARMED) // '');
+    my %ifaces = map { split /=/, $_, 2 } split ' ', $st->{ifaces} // '';
+    my $now = time;
+
+    if ($phase eq 'pre') {
+        # Ours only if net-suspend asked for this sleep moments ago; an arming
+        # whose sleep never happened must not claim some later one.
+        if (!$st->{go_at} || $now - $st->{go_at} > $STALE) {
+            logj("ignoring stale net-suspend state (armed " . fmt_time($st->{armed_at} // 0) . ")");
+            rtc_clear_if($st->{alarm_rtc}) if $st->{alarm_ours} && ($st->{alarm} // 0) < $now;
+            unlink $ARMED, $PRE_SNAP;
+            return 0;
+        }
+        # Wake-on again, in case a driver reset it on the way down.
+        capture('ethtool', '-s', $_, 'wol', $ifaces{$_}) for sort keys %ifaces;
+        spew($PRE_SNAP, NetMgr::Wol::format_wakeup_snapshot(wakeup_snapshot()));
+        $st->{slept_at} = $now;
+        spew($ARMED, NetMgr::Wol::format_kv($st));
+        return 0;
+    }
+    return 0 unless $phase eq 'post' && -e $PRE_SNAP;
+
+    my $pre = NetMgr::Wol::parse_wakeup_snapshot(slurp($PRE_SNAP));
+    my @fired = NetMgr::Wol::woke_sources($pre, wakeup_snapshot());
+    my ($pend_t, $pend_v) = rtc_pending();
+    my $rtc_fired = $st->{alarm} && !defined $pend_v && $now >= $st->{alarm} - 5;
+    my %devs = map { $_ => $st->{"dev.$_"} } grep { $st->{"dev.$_"} } keys %ifaces;
+    my $rtc_dev = abs_path("$RTC/device") // '';
+    my @why = NetMgr::Wol::explain_wake(\@fired, \%devs, $rtc_dev, $rtc_fired);
+
+    # Whatever woke it, the next MythTV recording still needs its alarm, and
+    # an alarm ours replaced still needs to go off: leave the earliest of
+    # those that are still ahead pending. An alarm set by someone else since
+    # (not ours) is left alone if it comes first.
+    my ($pending, $pending_why);
+    my $want = NetMgr::Wol::earliest(
+        ($st->{myth_alarm} && $st->{myth_alarm} > $now + $MIN_LEAD ? [ $st->{myth_alarm}, $st->{myth_why} ] : ()),
+        ($st->{ext_alarm} && $st->{ext_alarm} > $now + $MIN_LEAD ? [ $st->{ext_alarm}, 'an RTC alarm set elsewhere', $st->{ext_rtc} ] : ()));
+    my $ours_pending = defined $pend_v && $st->{alarm_ours} && $pend_v eq ($st->{alarm_rtc} // '');
+    if (defined $pend_v && !$ours_pending && (!$want || $pend_t <= $want->[0])) {
+        ($pending, $pending_why) = ($pend_t, 'an RTC alarm set elsewhere');
+    } elsif ($want && $ours_pending && abs($pend_t - $want->[0]) <= 2) {
+        ($pending, $pending_why) = @$want;
+    } elsif ($want) {
+        my ($t, $v);
+        if (defined $want->[2]) {           # the replaced alarm: its own raw value
+            write_sys("$RTC/wakealarm", "0\n");
+            write_sys("$RTC/wakealarm", "$want->[2]\n");
+            ($t, $v) = ($want->[0], line1("$RTC/wakealarm"));
+            $v = undef unless ($v // '') eq $want->[2];
+        } else {
+            ($t, $v) = rtc_set_best($want->[0], $pend_v);
+        }
+        ($pending, $pending_why) = ($t, $want->[1]) if defined $v;
+        logj("could not re-set the RTC alarm for $want->[1]") unless defined $v;
+    } elsif ($ours_pending) {
+        rtc_clear_if($st->{alarm_rtc});
+    }
+
+    my $why = @why ? join(', ', @why) : 'unknown (no wakeup source counted the event)';
+    my %last = (
+        kind        => $kind || $st->{mode},
+        slept_at    => $st->{slept_at} // $st->{armed_at},
+        woke_at     => $now,
+        woke_by     => $why,
+        alarm       => $st->{alarm},
+        alarm_why   => $st->{alarm_why},
+        pending     => $pending,
+        pending_why => $pending_why,
+        ifaces      => $st->{ifaces},
+        sources     => join(' ', map { $_->[0] } @fired),
+    );
+    make_path(dirname($LAST));
+    spew($LAST, NetMgr::Wol::format_kv(\%last));
+    logj("woke after " . fmt_dur($now - $last{slept_at}) . ": $why"
+        . ($pending ? "; RTC alarm still set for " . fmt_time($pending) . " ($pending_why)" : ''));
+    unlink $ARMED, $PRE_SNAP;
+    return 0;
+}
+
+sub show_last {
+    my $l = NetMgr::Wol::parse_kv(slurp($LAST) // '');
+    unless ($l->{slept_at}) { print "net-suspend: nothing recorded yet ($LAST)\n"; return 0 }
+    print "slept:   ", fmt_time($l->{slept_at}), " ($l->{kind})\n";
+    print "woke:    ", fmt_time($l->{woke_at}), " after ", fmt_dur($l->{woke_at} - $l->{slept_at}), "\n"
+        if $l->{woke_at};
+    print "woke by: $l->{woke_by}\n";
+    print "WOL on:  $l->{ifaces}\n" if $l->{ifaces};
+    print "alarm:   ", fmt_time($l->{alarm}), " ($l->{alarm_why})\n" if $l->{alarm};
+    print "pending: ", fmt_time($l->{pending}), " ($l->{pending_why})\n" if $l->{pending};
+    print "sources: $l->{sources}\n" if $l->{sources};
+    return 0;
+}

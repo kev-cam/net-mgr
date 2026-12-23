@@ -1,0 +1,11 @@
+#!/bin/sh
+# systemd-sleep hook for net-suspend (net-mgr). systemd runs every executable
+# in its system-sleep directory with pre|post and the kind of sleep.
+#
+# This acts only on sleeps net-suspend started (it leaves /run/net-suspend/armed):
+#   pre   re-assert Wake-on-LAN, snapshot /sys/class/wakeup
+#   post  record what woke the machine (net-suspend --last, the journal) and
+#         leave the RTC alarm set for the next MythTV recording (or an alarm
+#         net-suspend's replaced); clear net-suspend's own when nothing is due
+[ -e /run/net-suspend/armed ] || exit 0
+exec @BINDIR@/net-suspend --sleep-hook "$1" "$2"
