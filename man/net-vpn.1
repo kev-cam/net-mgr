@@ -1,0 +1,295 @@
+.TH NET-VPN 1 "2026-12-23" "net-mgr" "User Commands"
+.SH NAME
+net-vpn \- put this host into VPN mode (NameCheap FastVPN or any .ovpn) and back
+.SH SYNOPSIS
+.B net-vpn setup
+.I NAME
+.RB [ \-\-location
+.IR LOC ]
+.RB [ \-\-tcp ]
+.RB [ \-\-ovpn
+.IR FILE ]
+.RB [ \-\-user
+.IR USER ]
+.RB [ \-\-password\-file
+.IR FILE ]
+.RB [ \-\-backend
+.BR nm | openvpn ]
+.RB [ \-\-block\-ipv6 ]
+.RB [ \-\-direct
+.IR CIDR ]...
+.RB [ \-\-refresh ]
+.RB [ \-\-dry\-run ]
+.br
+.B net-vpn start
+.RI [ NAME ]
+.RB [ \-\-no\-ip ]
+.br
+.B net-vpn stop
+.RI [ NAME ]
+.br
+.B net-vpn status
+.RB [ \-\-no\-ip ]
+.br
+.B net-vpn list
+.br
+.B net-vpn locations
+.RI [ PATTERN ]
+.RB [ \-\-tcp ]
+.RB [ \-\-refresh ]
+.br
+.B net-vpn remove
+.I NAME
+.SH DESCRIPTION
+.B net-vpn
+switches a host's IPv4 traffic onto a commercial VPN and back.
+.B setup
+makes a named config once;
+.B start
+and
+.B stop
+then turn VPN mode on and off.
+.PP
+The built-in provider is NameCheap FastVPN, which on Linux is OpenVPN.
+.B net-vpn
+downloads NameCheap's server bundle
+.RI ( https://vpn.ncapi.io/groupedServerList.zip ,
+one .ovpn file per city, cached for 30 days), so a location name is all
+.B setup
+needs.
+For any other provider, pass its client config with
+.BR \-\-ovpn .
+.PP
+VPN mode is not persistent. It lasts until
+.B stop
+or a reboot.
+.SH CREDENTIALS
+NameCheap's manual (Linux and router) setup uses the FastVPN
+.I network
+username and password shown in the FastVPN account panel, not the
+namecheap.com account login.
+.B setup
+asks for them on the terminal the first time, or reads them from
+.B \-\-password\-file
+(two lines: username, then password).
+They are stored once per provider in
+.I /etc/net-mgr/secrets/vpn-namecheap
+(mode 0600) and reused by every NameCheap config.
+A config made with
+.B \-\-ovpn
+gets its own
+.IR /etc/net-mgr/secrets/vpn- NAME .
+Rerun
+.B setup
+with
+.B \-\-user
+to change them.
+.SH BACKENDS
+.TP
+.B nm
+A NetworkManager VPN profile called
+.BI net-vpn- NAME\fR,
+imported from the .ovpn, with the CA moved to
+.IR /etc/net-mgr/vpn/ NAME .ca.pem
+and the credentials saved in the profile.
+DNS pushed by the server is applied by NetworkManager, with
+.B ipv4.dns-priority=-50
+so it takes precedence over the LAN's resolvers.
+The desktop network menu shows the profile and can toggle it.
+This is the default whenever NetworkManager is running; it needs
+.BR network-manager-openvpn .
+.TP
+.B openvpn
+The distribution's
+.BI openvpn-client@net-vpn- NAME .service
+with
+.IR /etc/openvpn/client/net-vpn- NAME .conf .
+For hosts without NetworkManager.
+Pushed DNS reaches the resolver only if
+.B openvpn-systemd-resolved
+(on systemd-resolved hosts) or
+.B resolvconf
+is installed when
+.B setup
+runs. Otherwise lookups keep going to the old resolver, and
+.B setup
+warns about it.
+.SH COMMANDS
+.TP
+.BI setup " NAME"
+Create config
+.I NAME
+or redo it. Options that are not given keep the values they had before, so
+.B "setup seattle \-\-tcp"
+only changes the protocol.
+If the config is up, it is stopped first.
+.RS
+.TP
+.BI \-\-location " LOC\fR, " \-l " LOC"
+NameCheap location; the default is
+.I NAME
+itself.
+Matching ignores case and punctuation and is tried in this order: the full name
+.RB ( us-new-york ),
+the city alone
+.RB ( seattle ),
+a two-letter country code
+.RB ( us ),
+then part of the city
+.RB ( york ).
+More than one match is an error that lists the candidates.
+.TP
+.B \-\-tcp
+Use the TCP server set (default UDP). TCP gets through networks that block
+UDP 1194.
+.TP
+.BI \-\-ovpn " FILE"
+Use this OpenVPN client config instead of a NameCheap location.
+.TP
+.BI \-\-user " USER\fR, " \-u " USER"
+Set the username and prompt for the password.
+.TP
+.BI \-\-password\-file " FILE"
+Read the username and password from
+.IR FILE .
+With
+.BR \-\-user ,
+.I FILE
+may hold only the password.
+.TP
+.BR \-\-backend " nm" | openvpn
+Override the backend choice described above.
+.TP
+.B \-\-block\-ipv6
+While VPN mode is on, add unreachable routes for
+.B ::/1
+and
+.BR 8000::/1 .
+The provider carries only IPv4, so global IPv6 would otherwise go direct.
+On-link and LAN IPv6 routes are more specific and keep working.
+Anything that relies on IPv6 across the internet stops, including WireGuard
+mesh links that run over IPv6.
+.B \-\-no\-block\-ipv6
+turns the option off again.
+.TP
+.BI \-\-direct " CIDR"
+Keep
+.I CIDR
+on the normal uplink while VPN mode is on (repeatable, or comma-separated).
+Use it for sites that must keep reaching this host from outside, or that
+must see its real address.
+.TP
+.B \-\-refresh
+Download the server bundle again before choosing a server.
+.TP
+.BR \-\-dry\-run ", " \-n
+Print the metadata, the target files and the config that would be written.
+Nothing is changed, and root is not needed.
+.RE
+.TP
+.BR start " [" \fINAME\fR "]"
+Turn VPN mode on.
+.I NAME
+may be left out when only one config exists.
+Any other
+.B net-vpn
+config that is up is stopped first.
+Before the tunnel takes the default route,
+.B start
+gives each current inbound ssh peer (any port; found with
+.BR "ss \-p" )
+and each
+.B \-\-direct
+range a host route via the gateway it uses now, so the ssh session that ran
+.B start
+survives.
+.B start
+then waits up to 60 s for the tunnel and prints the interface traffic now
+leaves by and the public IPv4 address, which it asks ipinfo.io for (skip that
+with
+.BR \-\-no\-ip ).
+On an authentication failure it says that NameCheap wants the network
+credentials.
+.TP
+.BR stop " [" \fINAME\fR "]"
+Turn VPN mode off and remove the routes that
+.B start
+added. With no
+.IR NAME ,
+it stops whichever config is up.
+.TP
+.B status
+Show the configs, which one is up, the interface traffic leaves by, the
+ranges kept off the tunnel, and the public IPv4 address (skip that with
+.BR \-\-no\-ip ).
+Does not need root.
+.TP
+.B list
+Show only the configs.
+.TP
+.BR locations " [" \fIPATTERN\fR "]"
+List NameCheap locations, all of them or those matching
+.I PATTERN
+(matched as for
+.BR \-\-location ).
+.TP
+.BI remove " NAME"
+Stop the config if it is up, then delete its profile or unit config and its
+files. The provider's credentials are deleted along with the last config
+that uses them.
+.SH CAVEATS
+A full-tunnel VPN sends the replies to inbound connections from outside the
+LAN (port forwards, ssh from another site) through the tunnel, so those
+connections fail.
+.B start
+protects only the ssh sessions open at that moment; add
+.B \-\-direct
+ranges for anything else.
+.PP
+Do not use VPN mode on a host that routes for a LAN. Its clients' forwarded
+traffic would go into the tunnel without NAT.
+.PP
+.B net-vpn
+acts only on the profiles and units it created, which are named
+.BI net-vpn- NAME\fR.
+It never runs
+.BR "killall openvpn" ,
+so an OpenVPN server on the same host is not affected.
+.SH FILES
+.TP
+.IR /etc/net-mgr/vpn/ NAME .conf
+Config metadata: provider, location, protocol, backend and options.
+.TP
+.IR /etc/net-mgr/vpn/ NAME .ca.pem
+Provider CA (nm backend).
+.TP
+.IR /etc/net-mgr/secrets/vpn- PROVIDER
+Credentials: username and password, one per line, mode 0600.
+.TP
+.IR /etc/openvpn/client/net-vpn- NAME .conf
+Generated OpenVPN config (openvpn backend).
+.TP
+.IR /run/net-vpn/ NAME .routes
+Routes that
+.B start
+added, removed again by
+.BR stop .
+.TP
+.I /var/cache/net-mgr/vpn/namecheap/
+Cached server bundle (under
+.I ~/.cache/net-mgr/vpn
+for non-root users).
+.SH EXAMPLES
+.nf
+sudo net-vpn setup seattle            # NameCheap US-Seattle, asks for credentials
+sudo net-vpn start                    # VPN mode on
+net-vpn status
+sudo net-vpn stop                     # and off
+sudo net-vpn setup london \-l uk-london \-\-tcp \-\-block\-ipv6
+net-vpn locations us                  # every US location
+sudo net-vpn setup work \-\-ovpn ~/work.ovpn \-\-user me
+.fi
+.SH SEE ALSO
+.BR net-mgr (7),
+.BR nmcli (1),
+.BR openvpn (8)

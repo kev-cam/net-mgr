@@ -1,0 +1,787 @@
+#!/usr/bin/perl
+# net-vpn — put this host into VPN mode (its IPv4 traffic through a commercial
+# VPN) and take it back out.
+#
+#   net-vpn setup NAME [--location LOC] [--tcp]   make a config (once)
+#   net-vpn start [NAME]                          VPN mode on
+#   net-vpn stop  [NAME]                          VPN mode off
+#   net-vpn status | list | locations [PAT] | remove NAME
+#
+# The provider today is NameCheap FastVPN, which on Linux is OpenVPN: net-vpn
+# fetches NameCheap's per-city .ovpn bundle itself, so `setup seattle` is enough.
+# Any other provider's .ovpn works through `setup NAME --ovpn FILE`.
+#
+# Two backends, picked at setup:
+#   nm       a NetworkManager VPN profile (net-vpn-NAME). Pushed DNS is applied
+#            the way NM applies all DNS, and the desktop's network menu shows
+#            and toggles it. Default wherever NM is running.
+#   openvpn  the distro's openvpn-client@net-vpn-NAME.service. For hosts with no
+#            NM; DNS goes through openvpn-systemd-resolved or resolvconf when
+#            one is installed, otherwise lookups keep using the old resolver.
+#
+# VPN mode is not persistent: it lasts until `stop` or a reboot.
+#
+# What a full-tunnel VPN breaks, and what start does about it:
+#   - inbound connections from outside the LAN (a port forward, an ssh from
+#     another site): their replies would leave through the tunnel. start pins
+#     the peers of the current sshd sessions to the pre-VPN gateway, so the
+#     session it was typed into survives; `setup --direct CIDR` pins more.
+#   - IPv6 is not carried (the provider pushes IPv4 only) and goes direct.
+#     `setup --block-ipv6` makes global IPv6 unreachable while VPN mode is on.
+#   - a host that routes for a LAN would send its clients' traffic into the
+#     tunnel un-NATed. Use this on end hosts, not on the gateway.
+#
+# This never touches openvpn processes or units it did not create (no
+# `killall openvpn`): a host may also be running an OpenVPN server.
+
+use strict;
+use warnings;
+use Getopt::Long qw(GetOptionsFromArray :config no_ignore_case bundling);
+use File::Path qw(make_path remove_tree);
+use File::Temp qw(tempdir);
+use IO::Uncompress::Unzip qw($UnzipError);
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use NetMgr::Secret ();
+use NetMgr::Vpn ();
+
+my $ETC   = $ENV{NET_VPN_ETC} // '/etc/net-mgr/vpn';
+my $RUN   = $ENV{NET_VPN_RUN} // '/run/net-vpn';
+my $OVPN_CLIENT_DIR = '/etc/openvpn/client';
+my $BUNDLE_MAX_AGE_DAYS = 30;
+
+sub usage {
+    return <<'EOT';
+net-vpn — put this host into VPN mode and back (NameCheap FastVPN, or any .ovpn).
+
+Usage:
+  net-vpn setup NAME [options]   create or redo config NAME
+      --location LOC, -l LOC     server location (default: NAME); 'seattle',
+                                 'us-new-york', 'GB-London' ... see `locations`
+      --tcp                      OpenVPN over TCP 443-style (default UDP)
+      --ovpn FILE                use this .ovpn instead of a NameCheap location
+      --user USER, -u USER       VPN username (prompts for the password)
+      --password-file FILE       two lines: username, password
+      --backend nm|openvpn       default: nm when NetworkManager is running
+      --block-ipv6               make global IPv6 unreachable in VPN mode
+      --direct CIDR              keep CIDR on the normal uplink (repeatable)
+      --refresh                  re-download the provider's server list
+      --dry-run, -n              show what would be written; change nothing
+  net-vpn start [NAME]           VPN mode on (NAME optional if only one config)
+  net-vpn stop [NAME]            VPN mode off (default: whichever is on)
+  net-vpn status [--no-ip]       configs, what is up, where traffic leaves, public IP
+  net-vpn list                   configs only
+  net-vpn locations [PATTERN] [--tcp] [--refresh]
+  net-vpn remove NAME            stop and delete config NAME
+
+NameCheap credentials are the FastVPN *network* username and password from the
+FastVPN account panel (needed for manual/router/Linux setups) — not your
+namecheap.com login. They are stored once per provider in
+/etc/net-mgr/secrets/vpn-namecheap and reused by every NameCheap config.
+
+setup, start, stop and remove need root.
+EOT
+}
+
+my $cmd = shift @ARGV // '';
+if ($cmd eq '' || $cmd =~ /\A(?:-h|--help|help)\z/) {
+    print usage();
+    exit($cmd eq '' ? 2 : 0);
+}
+
+my %dispatch = (
+    setup     => \&cmd_setup,
+    start     => \&cmd_start,
+    up        => \&cmd_start,
+    stop      => \&cmd_stop,
+    down      => \&cmd_stop,
+    status    => \&cmd_status,
+    list      => \&cmd_list,
+    locations => \&cmd_locations,
+    remove    => \&cmd_remove,
+);
+my $fn = $dispatch{$cmd} or do {
+    print STDERR "net-vpn: unknown command '$cmd'\n\n", usage();
+    exit 2;
+};
+exit($fn->(@ARGV) // 0);
+
+# ---------------------------------------------------------------- helpers
+
+sub die_msg { print STDERR "net-vpn: $_[0]\n"; exit($_[1] // 1) }
+
+sub need_root {
+    return if $> == 0;
+    die_msg("'$_[0]' needs root: sudo net-vpn $_[0] ...");
+}
+
+sub have { my $p = `sh -c 'command -v $_[0]' 2>/dev/null`; chomp $p; length $p ? $p : undef }
+
+# Run a command without a shell; return (output incl. stderr, exit code).
+sub capture {
+    my @cmd = @_;
+    my $pid = open(my $fh, '-|') // die_msg("fork: $!");
+    if (!$pid) {
+        open STDERR, '>&', \*STDOUT;
+        exec { $cmd[0] } @cmd or exit 127;
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close $fh;
+    return ($out, $? >> 8);
+}
+
+sub run_ok { my ($out, $rc) = capture(@_); return $rc == 0 }
+
+sub slurp {
+    my ($p) = @_;
+    open my $fh, '<', $p or return undef;
+    local $/;
+    my $s = <$fh>;
+    close $fh;
+    return $s;
+}
+
+# Write via a temp file in the same directory so a reader never sees half a file.
+sub spew {
+    my ($p, $content, $mode) = @_;
+    my $tmp = "$p.net-vpn.$$";
+    my $old = umask 077;
+    open my $fh, '>', $tmp or die_msg("write $tmp: $!");
+    print $fh $content;
+    close $fh or die_msg("write $tmp: $!");
+    umask $old;
+    chmod $mode // 0600, $tmp;
+    rename $tmp, $p or die_msg("rename $tmp -> $p: $!");
+}
+
+sub meta_path { "$ETC/$_[0].conf" }
+
+sub load_meta {
+    my ($name) = @_;
+    my $t = slurp(meta_path($name)) // return undef;
+    my $m = NetMgr::Vpn::parse_meta($t);
+    $m->{name} = $name;
+    return $m;
+}
+
+sub all_configs {
+    opendir my $dh, $ETC or return ();
+    my @n = sort grep { NetMgr::Vpn::valid_name($_) }
+            map { /\A(.+)\.conf\z/ ? $1 : () } readdir $dh;
+    closedir $dh;
+    return grep { defined } map { load_meta($_) } @n;
+}
+
+sub get_config {
+    my ($name) = @_;
+    die_msg("bad config name '$name'") unless NetMgr::Vpn::valid_name($name);
+    my $m = load_meta($name) or die_msg("no config '$name' (net-vpn setup $name)");
+    return $m;
+}
+
+# NAME given, or the only config there is.
+sub pick_config {
+    my ($name) = @_;
+    return get_config($name) if defined $name;
+    my @all = all_configs();
+    die_msg("no configs yet: net-vpn setup NAME --location LOC") unless @all;
+    return $all[0] if @all == 1;
+    die_msg("several configs, say which: " . join(' ', map { $_->{name} } @all));
+}
+
+sub label_of {
+    my ($m) = @_;
+    my $p = $NetMgr::Vpn::PROVIDERS{ $m->{provider} // '' };
+    return $p ? "$p->{label} $m->{location} ($m->{proto})" : ($m->{source} // 'custom .ovpn');
+}
+
+# ---------------------------------------------------------------- backends
+
+sub nm_usable {
+    my $nmcli = have('nmcli') or return 0;
+    my ($out) = capture($nmcli, '-t', '-f', 'RUNNING', 'general');
+    return 0 unless $out =~ /\Arunning/m;
+    return 1 if grep { -e } map { "$_/nm-openvpn-service.name" }
+        '/usr/lib/NetworkManager/VPN', '/etc/NetworkManager/VPN';
+    return 0;
+}
+
+sub ovpn_unit_file {
+    return (grep { -e } map { "$_/openvpn-client\@.service" }
+            '/lib/systemd/system', '/usr/lib/systemd/system', '/etc/systemd/system')[0];
+}
+
+# nmcli -t output: colon-separated with backslash-escaped colons.
+sub nm_split {
+    my ($line) = @_;
+    my (@f, $cur);
+    $cur = '';
+    my @c = split //, $line;
+    for (my $i = 0; $i <= $#c; $i++) {
+        if ($c[$i] eq '\\' && $i < $#c) { $cur .= $c[++$i]; next }
+        if ($c[$i] eq ':') { push @f, $cur; $cur = ''; next }
+        $cur .= $c[$i];
+    }
+    push @f, $cur;
+    return @f;
+}
+
+sub nm_connections {
+    my (@extra) = @_;
+    my ($out, $rc) = capture('nmcli', '-t', '-f', 'NAME,UUID,TYPE,FILENAME',
+                             'connection', 'show', @extra);
+    return () if $rc;
+    return map { my @f = nm_split($_); { name => $f[0], uuid => $f[1], type => $f[2], file => $f[3] } }
+           grep { length } split /\n/, $out;
+}
+
+sub is_active {
+    my ($m) = @_;
+    if (($m->{backend} // '') eq 'nm') {
+        return 0 unless have('nmcli');
+        my $id = NetMgr::Vpn::nm_id($m->{name});
+        return scalar grep { $_->{name} eq $id } nm_connections('--active');
+    }
+    my ($st) = capture('systemctl', 'is-active', NetMgr::Vpn::unit_of($m->{name}));
+    chomp $st;
+    return $st =~ /\A(?:active|activating|reloading)\z/ ? 1 : 0;
+}
+
+sub nm_delete_profile {
+    my ($name) = @_;
+    return unless have('nmcli');
+    my $id = NetMgr::Vpn::nm_id($name);
+    run_ok('nmcli', 'connection', 'delete', 'uuid', $_->{uuid})
+        for grep { $_->{name} eq $id } nm_connections();
+}
+
+sub backend_up {
+    my ($m) = @_;
+    if ($m->{backend} eq 'nm') {
+        my ($out, $rc) = capture('nmcli', '--wait', '90', 'connection', 'up', 'id',
+                                 NetMgr::Vpn::nm_id($m->{name}));
+        return (!$rc, $out);
+    }
+    my $unit = NetMgr::Vpn::unit_of($m->{name});
+    my $t0 = time;
+    run_ok('systemctl', 'reset-failed', $unit);
+    my ($out, $rc) = capture('systemctl', 'start', '--no-block', $unit);
+    return (0, $out) if $rc;
+    # Type=notify: 'active' only once openvpn reports the tunnel initialised.
+    # 'resolv-retry infinite' means an unreachable server never fails by
+    # itself, so give up here rather than wait on systemd's start timeout.
+    my $st = '';
+    while (time - $t0 < 60) {
+        ($st) = capture('systemctl', 'is-active', $unit);
+        chomp $st;
+        last if $st eq 'active' || $st eq 'failed' || $st eq 'inactive';
+        select undef, undef, undef, 0.5;
+    }
+    return (1, '') if $st eq 'active';
+    my ($log) = capture('journalctl', '-u', $unit, '--no-pager', '-o', 'cat',
+                        '-n', '25', '--since', '@' . $t0);
+    run_ok('systemctl', 'stop', $unit);
+    return (0, "($unit is '$st' after " . (time - $t0) . "s)\n" . $log);
+}
+
+sub backend_down {
+    my ($m) = @_;
+    if ($m->{backend} eq 'nm') {
+        return capture('nmcli', 'connection', 'down', 'id', NetMgr::Vpn::nm_id($m->{name}));
+    }
+    return capture('systemctl', 'stop', NetMgr::Vpn::unit_of($m->{name}));
+}
+
+# ---------------------------------------------------------------- server bundle
+
+sub cache_base {
+    return $ENV{NET_VPN_CACHE} if defined $ENV{NET_VPN_CACHE};
+    return '/var/cache/net-mgr/vpn' if $> == 0;
+    return ($ENV{XDG_CACHE_HOME} // (($ENV{HOME} // '/tmp') . '/.cache')) . '/net-mgr/vpn';
+}
+
+sub fetch_bundle {
+    my ($provider, $dir) = @_;
+    my $url = $NetMgr::Vpn::PROVIDERS{$provider}{bundle};
+    make_path(cache_base());
+    my $tmp = tempdir('fetch.XXXXXX', DIR => cache_base(), CLEANUP => 1);
+    my $zip = "$tmp/bundle.zip";
+    my ($out, $rc);
+    if (have('curl')) {
+        ($out, $rc) = capture('curl', '-fsSL', '--max-time', '120', '-o', $zip, $url);
+    } elsif (have('wget')) {
+        ($out, $rc) = capture('wget', '-q', '-T', '120', '-O', $zip, $url);
+    } else {
+        return "neither curl nor wget is installed";
+    }
+    return "download $url failed: $out" if $rc;
+
+    my $new = "$tmp/new";
+    my $u = IO::Uncompress::Unzip->new($zip) or return "unzip $url: $UnzipError";
+    my $n = 0;
+    my $status;
+    for ($status = 1; $status > 0; $status = $u->nextStream) {
+        my $member = $u->getHeaderInfo->{Name} // '';
+        my ($proto, $file) = NetMgr::Vpn::bundle_member($provider, $member) or next;
+        my ($data, $buf) = ('', '');
+        while (($status = $u->read($buf)) > 0) { $data .= $buf }
+        last if $status < 0;
+        make_path("$new/$proto");
+        open my $fh, '>', "$new/$proto/$file" or return "write $new/$proto/$file: $!";
+        print $fh $data;
+        close $fh;
+        $n++;
+    }
+    return "unzip $url: $UnzipError" if $status < 0;
+    return "no server configs found in $url" unless $n;
+
+    if (open my $st, '>', "$new/.fetched") { close $st }
+    remove_tree("$dir.old") if -d "$dir.old";
+    rename $dir, "$dir.old" if -d $dir;
+    rename $new, $dir or return "install $dir: $!";
+    remove_tree("$dir.old");
+    return undef;
+}
+
+sub ensure_bundle {
+    my ($provider, $force) = @_;
+    my $dir = cache_base() . "/$provider";
+    my $stamp = "$dir/.fetched";
+    return $dir if !$force && -e $stamp && -M $stamp < $BUNDLE_MAX_AGE_DAYS;
+    print STDERR "net-vpn: fetching $NetMgr::Vpn::PROVIDERS{$provider}{label} server list...\n";
+    my $err = fetch_bundle($provider, $dir);
+    return $dir unless $err;
+    die_msg($err) unless -e $stamp;
+    print STDERR "net-vpn: $err\nnet-vpn: using the cached list from "
+        . scalar(localtime((stat $stamp)[9])) . "\n";
+    return $dir;
+}
+
+# location => file name, for one protocol.
+sub locations {
+    my ($provider, $dir, $proto) = @_;
+    opendir my $dh, "$dir/$proto" or return ();
+    my %loc;
+    for my $f (readdir $dh) {
+        my (undef, undef, $l) = NetMgr::Vpn::bundle_member($provider, "$proto/$f") or next;
+        $loc{$l} = $f;
+    }
+    closedir $dh;
+    return %loc;
+}
+
+# ---------------------------------------------------------------- routes kept off the tunnel
+
+sub route_state { "$RUN/$_[0].routes" }
+
+# Before the tunnel takes the default: pin each target to the gateway it uses
+# now. Only routes this run added are recorded, so stop never deletes one that
+# was there already.
+sub pin_routes {
+    my ($m) = @_;
+    my @undo;
+    my @targets;
+    my ($ss) = capture('ss', '-Htnp', 'state', 'established');
+    push @targets, map { "$_/32" } NetMgr::Vpn::sshd_peers($ss);
+    push @targets, grep { NetMgr::Vpn::valid_cidr4($_) } split /\s*,\s*/, $m->{direct} // '';
+    my %seen;
+    for my $t (grep { !$seen{$_}++ } @targets) {
+        $t .= '/32' unless $t =~ m{/};
+        (my $addr = $t) =~ s{/.*}{};
+        my ($out, $rc) = capture('ip', '-4', 'route', 'get', $addr);
+        next if $rc;
+        my $r = NetMgr::Vpn::parse_route_get($out);
+        next unless $r->{via} && $r->{dev};     # on-link already beats the tunnel's /1s
+        if (run_ok('ip', '-4', 'route', 'add', $t, 'via', $r->{via}, 'dev', $r->{dev})) {
+            push @undo, "-4 $t via $r->{via} dev $r->{dev}";
+            print "  keeping $t on $r->{dev} via $r->{via}\n";
+        }
+    }
+    if ($m->{block_ipv6}) {
+        for my $p ('::/1', '8000::/1') {
+            push @undo, "-6 unreachable $p"
+                if run_ok('ip', '-6', 'route', 'add', 'unreachable', $p);
+        }
+        print "  global IPv6 blocked while VPN mode is on\n";
+    }
+    make_path($RUN, { mode => 0755 });
+    spew(route_state($m->{name}), join('', map { "$_\n" } @undo), 0644);
+}
+
+sub unpin_routes {
+    my ($name) = @_;
+    my $t = slurp(route_state($name)) // return;
+    for my $l (split /\n/, $t) {
+        my ($fam, @spec) = split ' ', $l;
+        next unless $fam && $fam =~ /\A-[46]\z/ && @spec;
+        run_ok('ip', $fam, 'route', 'del', @spec);
+    }
+    unlink route_state($name);
+}
+
+sub egress {
+    my ($out, $rc) = capture('ip', '-4', 'route', 'get', '1.1.1.1');
+    return '(no IPv4 route)' if $rc;
+    my $r = NetMgr::Vpn::parse_route_get($out);
+    return ($r->{dev} // '?') . ($r->{via} ? " via $r->{via}" : '');
+}
+
+sub public_ip {
+    return undef unless have('curl');
+    my ($out, $rc) = capture('curl', '-4', '-fsS', '--max-time', '6', 'https://ipinfo.io/ip');
+    return undef if $rc;
+    $out =~ s/\s+//g;
+    return $out =~ /\A[0-9.]+\z/ ? $out : undef;
+}
+
+# ---------------------------------------------------------------- setup
+
+sub prompt_tty {
+    my ($q, $secret) = @_;
+    open my $tty, '+<', '/dev/tty' or die_msg("no terminal to ask for $q; use --password-file");
+    print $tty "$q: ";
+    system('sh', '-c', 'stty -echo < /dev/tty') if $secret;
+    my $a = <$tty>;
+    if ($secret) { system('sh', '-c', 'stty echo < /dev/tty'); print $tty "\n" }
+    close $tty;
+    chomp($a //= '');
+    return $a;
+}
+
+sub cmd_setup {
+    my @args = @_;
+    my %o = (direct => []);
+    GetOptionsFromArray(\@args, \%o, 'location|l=s', 'tcp', 'udp', 'provider=s', 'ovpn=s',
+        'user|u=s', 'password-file=s', 'backend=s', 'block-ipv6!', 'direct=s@',
+        'refresh', 'dry-run|n') or exit 2;
+    my $name = shift @args // die_msg("setup needs a NAME (e.g. net-vpn setup seattle)", 2);
+    die_msg("bad config name '$name' (letters, digits, . _ -)", 2)
+        unless NetMgr::Vpn::valid_name($name);
+    die_msg("unexpected argument '$args[0]'", 2) if @args;
+    my $dry = $o{'dry-run'};
+    need_root('setup') unless $dry;
+
+    my $old = load_meta($name);
+    my %m = (name => $name);
+    my ($ovpn, $source);
+
+    # Redoing a --ovpn config without naming the file again: same file.
+    $o{ovpn} = $old->{source}
+        if !defined $o{ovpn} && !defined $o{location} && !defined $o{provider}
+        && $old && ($old->{provider} // '') eq 'custom';
+
+    if (defined $o{ovpn}) {
+        $ovpn = slurp($o{ovpn}) // die_msg("read $o{ovpn}: $!");
+        die_msg("$o{ovpn} has no 'remote' line — not an OpenVPN client config")
+            unless $ovpn =~ /^\s*remote\s/m;
+        $source = $o{ovpn};
+        $m{provider} = 'custom';
+        $m{source}   = $source;
+        $m{secret}   = "vpn-$name";
+        $m{proto}    = $ovpn =~ /^\s*proto\s+(tcp|udp)/m ? $1 : 'udp';
+        $m{location} = '-';
+    } else {
+        my $prov = $o{provider} // 'namecheap';
+        die_msg("unknown provider '$prov' (known: "
+            . join(', ', sort keys %NetMgr::Vpn::PROVIDERS) . "; or use --ovpn FILE)")
+            unless $NetMgr::Vpn::PROVIDERS{$prov};
+        my $same  = $old && ($old->{provider} // '') eq $prov;
+        my $proto = $o{tcp} ? 'tcp' : $o{udp} ? 'udp' : ($same ? $old->{proto} : 'udp');
+        my $want  = $o{location} // ($same ? $old->{location} : $name);
+        my $dir = ensure_bundle($prov, $o{refresh});
+        my %loc = locations($prov, $dir, $proto);
+        my @hit = NetMgr::Vpn::match_location($want, sort keys %loc);
+        die_msg("no $proto location matches '$want' — net-vpn locations [PATTERN]"
+            . (defined $o{location} ? '' : ", or pass --location")) unless @hit;
+        die_msg("'$want' matches " . scalar(@hit) . " locations, be more specific:\n  "
+            . join("\n  ", @hit)) if @hit > 1;
+        $source = "$dir/$proto/$loc{$hit[0]}";
+        $ovpn = slurp($source) // die_msg("read $source: $!");
+        @m{qw(provider location proto secret)} = ($prov, $hit[0], $proto, "vpn-$prov");
+    }
+
+    # Backend: as asked, else as before, else NM when it is running.
+    my $backend = $o{backend} // ($old ? $old->{backend} : undef)
+               // (nm_usable() ? 'nm' : 'openvpn');
+    die_msg("--backend is nm or openvpn", 2) unless $backend =~ /\A(?:nm|openvpn)\z/;
+    if ($backend eq 'nm') {
+        die_msg("NetworkManager with its OpenVPN plugin is needed for --backend nm:\n"
+            . "  apt install network-manager-openvpn   (or --backend openvpn)") unless nm_usable();
+    } else {
+        die_msg("openvpn is needed: apt install openvpn")
+            unless -x '/usr/sbin/openvpn' && ovpn_unit_file();
+    }
+    $m{backend} = $backend;
+    $m{block_ipv6} = defined $o{'block-ipv6'} ? ($o{'block-ipv6'} ? 1 : 0)
+                   : ($old ? ($old->{block_ipv6} // 0) : 0);
+    if (@{ $o{direct} }) {
+        my @d = map { split /\s*,\s*/ } @{ $o{direct} };
+        NetMgr::Vpn::valid_cidr4($_) or die_msg("--direct '$_' is not an IPv4 address/CIDR", 2) for @d;
+        $m{direct} = join ',', @d;
+    } elsif ($old) {
+        $m{direct} = $old->{direct};
+    }
+
+    # Credentials: from --password-file, asked for, or the ones already stored.
+    my $secret_path = NetMgr::Secret::dir() . "/$m{secret}";
+    my ($user, $pass);
+    if (defined $o{'password-file'}) {
+        my $t = slurp($o{'password-file'}) // die_msg("read $o{'password-file'}: $!");
+        ($user, $pass) = NetMgr::Vpn::parse_auth($t);
+        if (!defined $user && defined $o{user}) {           # a file with only the password
+            ($pass = $t) =~ s/\s+\z//;
+            $user = $o{user};
+        }
+        die_msg("$o{'password-file'}: want two lines, username then password")
+            unless defined $user && defined $pass && length $pass;
+        $user = $o{user} if defined $o{user};
+    } elsif (defined $o{user} || !-e $secret_path) {
+        if ($dry) {
+            print "# would ask for the VPN username and password\n";
+        } else {
+            print "VPN credentials for $m{secret}"
+                . ($m{provider} eq 'namecheap'
+                   ? " — the FastVPN *network* username/password from the FastVPN panel,"
+                     . " not your namecheap.com login" : '') . "\n";
+            $user = $o{user} // prompt_tty('username');
+            $pass = prompt_tty('password', 1);
+            die_msg("username and password are both needed") unless length $user && length $pass;
+        }
+    } elsif (!$dry) {
+        my ($t, $err) = NetMgr::Secret::get($m{secret});
+        die_msg($err) if $err;
+        ($user, $pass) = NetMgr::Vpn::parse_auth($t);
+        die_msg("$secret_path is not 'username<newline>password' — rerun with --user")
+            unless defined $user;
+    }
+
+    my $ca_path = "$ETC/$name.ca.pem";
+    my $conf_path = "$OVPN_CLIENT_DIR/net-vpn-$name.conf";
+    my ($dns, $dns_hook);
+    if ($backend eq 'openvpn') {
+        my ($rs) = capture('systemctl', 'is-active', 'systemd-resolved');
+        if ($rs =~ /\Aactive/ && -x '/etc/openvpn/update-systemd-resolved') {
+            ($dns, $dns_hook) = ('resolved', '/etc/openvpn/update-systemd-resolved');
+        } elsif (-x '/etc/openvpn/update-resolv-conf' && -x '/sbin/resolvconf') {
+            ($dns, $dns_hook) = ('resolvconf', '/etc/openvpn/update-resolv-conf');
+        }
+    }
+
+    my $label = label_of(\%m);
+    if ($dry) {
+        print "# config $name: $label, backend $backend\n";
+        print "# metadata -> ", meta_path($name), "\n", NetMgr::Vpn::format_meta(\%m);
+        print "# credentials -> $secret_path", (-e $secret_path && !defined $user ? " (kept)" : ''), "\n";
+        if ($backend eq 'nm') {
+            my ($t, $pem) = NetMgr::Vpn::split_ca($ovpn, $ca_path);
+            print "# CA -> $ca_path\n" if defined $pem;
+            print "# NetworkManager profile ", NetMgr::Vpn::nm_id($name), " imported from:\n",
+                  NetMgr::Vpn::render_nm_import($ovpn, $ca_path);
+        } else {
+            print "# DNS: ", ($dns ? "via $dns_hook" : "no openvpn DNS hook installed — lookups"
+                . " would keep using the current resolver"), "\n";
+            print "# -> $conf_path (", NetMgr::Vpn::unit_of($name), ")\n",
+                  NetMgr::Vpn::render_openvpn($ovpn, name => $name, source => $label,
+                      auth_file => $secret_path, dns => $dns, dns_hook => $dns_hook);
+        }
+        return 0;
+    }
+
+    # Redoing a config that is up: take it down first, it is about to change.
+    if ($old && is_active($old)) {
+        print "net-vpn: $name is up; stopping it to apply the new config\n";
+        stop_one($old);
+    }
+
+    make_path($ETC, { mode => 0755 });
+    make_path(NetMgr::Secret::dir(), { mode => 0700 });
+    spew($secret_path, "$user\n$pass\n", 0600) if defined $user;
+
+    if ($backend eq 'nm') {
+        unlink $conf_path;                         # in case it was an openvpn config before
+        my ($t, $pem) = NetMgr::Vpn::split_ca($ovpn, $ca_path);
+        spew($ca_path, $pem, 0644) if defined $pem;
+        my $tmp = tempdir('net-vpn.XXXXXX', TMPDIR => 1, CLEANUP => 1);
+        my $imp = "$tmp/" . NetMgr::Vpn::nm_id($name) . ".ovpn";   # file name = profile id
+        spew($imp, NetMgr::Vpn::render_nm_import($ovpn, $ca_path), 0600);
+        nm_delete_profile($name);
+        my ($out, $rc) = capture('nmcli', 'connection', 'import', 'type', 'openvpn', 'file', $imp);
+        die_msg("nmcli import failed:\n$out") if $rc;
+        my ($c) = grep { $_->{name} eq NetMgr::Vpn::nm_id($name) } nm_connections();
+        die_msg("imported profile " . NetMgr::Vpn::nm_id($name) . " not found") unless $c;
+        die_msg("profile has no keyfile to store credentials in") unless $c->{file} && -f $c->{file};
+        # Credentials and the rest go straight into the keyfile: vpn.data is a
+        # dict nmcli can only replace whole, and passing the password in argv
+        # would show it in ps. Saved by the system (password-flags=0), so the
+        # desktop's VPN toggle connects without asking.
+        my $kf = slurp($c->{file}) // die_msg("read $c->{file}: $!");
+        $kf = NetMgr::Vpn::keyfile_set($kf, 'connection', [ autoconnect => 'false' ]);
+        $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn', [ username => $user, 'password-flags' => '0' ]);
+        $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn-secrets', [ password => $pass ]);
+        # Prefer the tunnel's DNS over every other link's while it is up.
+        $kf = NetMgr::Vpn::keyfile_set($kf, 'ipv4', [ 'dns-priority' => '-50' ]);
+        spew($c->{file}, $kf, 0600);
+        ($out, $rc) = capture('nmcli', 'connection', 'load', $c->{file});
+        die_msg("nmcli connection load $c->{file} failed:\n$out") if $rc;
+    } else {
+        nm_delete_profile($name);                  # in case it was an nm config before
+        unlink $ca_path;
+        make_path($OVPN_CLIENT_DIR, { mode => 0755 });
+        spew($conf_path, NetMgr::Vpn::render_openvpn($ovpn, name => $name, source => $label,
+            auth_file => $secret_path, dns => $dns, dns_hook => $dns_hook), 0600);
+        print "net-vpn: no openvpn DNS hook here — in VPN mode lookups still go to the"
+            . " current resolver.\n  Install openvpn-systemd-resolved (systemd-resolved hosts)"
+            . " or resolvconf, then rerun setup.\n" unless $dns;
+    }
+    spew(meta_path($name), NetMgr::Vpn::format_meta(\%m), 0644);
+
+    my $n = () = all_configs();
+    print "net-vpn: config '$name' ready — $label, backend $backend\n"
+        . "  VPN mode on:  sudo net-vpn start" . ($n > 1 ? " $name" : '') . "\n";
+    return 0;
+}
+
+# ---------------------------------------------------------------- start / stop
+
+sub stop_one {
+    my ($m) = @_;
+    my ($out, $rc) = backend_down($m);
+    unpin_routes($m->{name});
+    return ($rc == 0, $out);
+}
+
+sub cmd_start {
+    my @args = @_;
+    my %o;
+    GetOptionsFromArray(\@args, \%o, 'no-ip') or exit 2;
+    need_root('start');
+    my $m = pick_config(shift @args);
+
+    for my $other (grep { $_->{name} ne $m->{name} && is_active($_) } all_configs()) {
+        print "net-vpn: stopping $other->{name} first\n";
+        stop_one($other);
+    }
+    if (is_active($m)) {
+        print "net-vpn: $m->{name} is already up — traffic leaves via ", egress(), "\n";
+        return 0;
+    }
+
+    print "net-vpn: VPN mode on — $m->{name}: ", label_of($m), "\n";
+    pin_routes($m);
+    my ($ok, $out) = backend_up($m);
+    unless ($ok) {
+        unpin_routes($m->{name});
+        print STDERR "net-vpn: $m->{name} did not come up:\n$out";
+        print STDERR "net-vpn: the server refused the credentials. NameCheap wants the FastVPN"
+            . " *network* username/password (FastVPN panel), not the namecheap.com login:\n"
+            . "  sudo net-vpn setup $m->{name} --user USERNAME\n"
+            if $out =~ /AUTH_FAILED|auth.*fail|secrets were required/i;
+        return 1;
+    }
+    print "net-vpn: up — traffic leaves via ", egress(), "\n";
+    unless ($o{'no-ip'}) {
+        my $ip = public_ip();
+        print "net-vpn: public IPv4 is now ", ($ip // '(could not ask ipinfo.io)'), "\n";
+    }
+    return 0;
+}
+
+sub cmd_stop {
+    my @args = @_;
+    need_root('stop');
+    my @which = grep { is_active($_) } (@args ? (get_config($args[0])) : all_configs());
+    unpin_routes($args[0]) if @args && !@which;
+    unless (@which) {
+        # Nothing up — but leftover pins from a crashed or rebooted-around run
+        # would still steer traffic, so clear them.
+        if (opendir my $dh, $RUN) {
+            unpin_routes($_) for map { /\A(.+)\.routes\z/ ? $1 : () } readdir $dh;
+            closedir $dh;
+        }
+        print "net-vpn: VPN mode is not on\n";
+        return 0;
+    }
+    my $rc = 0;
+    for my $m (@which) {
+        my ($ok, $out) = stop_one($m);
+        if ($ok) { print "net-vpn: VPN mode off — $m->{name} stopped\n" }
+        else     { print STDERR "net-vpn: stopping $m->{name}: $out"; $rc = 1 }
+    }
+    print "net-vpn: traffic leaves via ", egress(), "\n";
+    return $rc;
+}
+
+# ---------------------------------------------------------------- status / list / locations / remove
+
+sub print_table {
+    my @all = @_;
+    my $w = 4;
+    for (@all) { $w = length $_->{name} if length $_->{name} > $w }
+    printf "%-*s  %-7s  %-8s  %s\n", $w, 'NAME', 'STATE', 'BACKEND', 'SERVER';
+    for my $m (@all) {
+        printf "%-*s  %-7s  %-8s  %s%s\n", $w, $m->{name}, ($m->{_up} ? 'UP' : '-'),
+            $m->{backend} // '?', label_of($m), ($m->{block_ipv6} ? ', IPv6 blocked' : '');
+    }
+}
+
+sub cmd_list {
+    my @all = all_configs();
+    unless (@all) { print "net-vpn: no configs (net-vpn setup NAME --location LOC)\n"; return 0 }
+    $_->{_up} = is_active($_) for @all;
+    print_table(@all);
+    return 0;
+}
+
+sub cmd_status {
+    my @args = @_;
+    my %o;
+    GetOptionsFromArray(\@args, \%o, 'no-ip') or exit 2;
+    my @all = all_configs();
+    $_->{_up} = is_active($_) for @all;
+    if (@all) { print_table(@all); print "\n" }
+    else      { print "net-vpn: no configs (net-vpn setup NAME --location LOC)\n" }
+    my @up = grep { $_->{_up} } @all;
+    print "VPN mode: ", (@up ? "ON (" . join(', ', map { $_->{name} } @up) . ")" : 'off'), "\n";
+    print "traffic leaves via: ", egress(), "\n";
+    my @kept = map { (split ' ')[1] } grep { /\A-4 / }
+               map { split /\n/, slurp(route_state($_->{name})) // '' } @up;
+    print "kept off the tunnel: ", join(', ', @kept), "\n" if @kept;
+    unless ($o{'no-ip'}) {
+        print "public IPv4: ", (public_ip() // '(could not ask ipinfo.io)'), "\n";
+    }
+    return 0;
+}
+
+sub cmd_locations {
+    my @args = @_;
+    my %o;
+    GetOptionsFromArray(\@args, \%o, 'tcp', 'refresh', 'provider=s') or exit 2;
+    my $prov = $o{provider} // 'namecheap';
+    die_msg("unknown provider '$prov'") unless $NetMgr::Vpn::PROVIDERS{$prov};
+    my $dir = ensure_bundle($prov, $o{refresh});
+    my %loc = locations($prov, $dir, $o{tcp} ? 'tcp' : 'udp');
+    my @l = sort keys %loc;
+    @l = NetMgr::Vpn::match_location($args[0], @l) if defined $args[0];
+    print "$_\n" for @l;
+    print STDERR "net-vpn: no location matches '$args[0]'\n" if defined $args[0] && !@l;
+    return @l ? 0 : 1;
+}
+
+sub cmd_remove {
+    my @args = @_;
+    need_root('remove');
+    my $m = get_config($args[0] // die_msg("remove needs a NAME", 2));
+    stop_one($m) if is_active($m);
+    nm_delete_profile($m->{name});
+    unlink "$OVPN_CLIENT_DIR/net-vpn-$m->{name}.conf", "$ETC/$m->{name}.ca.pem",
+           meta_path($m->{name}), route_state($m->{name});
+    # Credentials are per provider; drop them with the last config using them.
+    my $sp = NetMgr::Secret::dir() . "/$m->{secret}";
+    if ($m->{secret} && -e $sp && !grep { ($_->{secret} // '') eq $m->{secret} } all_configs()) {
+        unlink $sp;
+        print "net-vpn: removed $sp (no other config uses it)\n";
+    }
+    print "net-vpn: config '$m->{name}' removed\n";
+    return 0;
+}
