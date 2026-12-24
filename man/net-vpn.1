@@ -16,6 +16,7 @@ net-vpn \- put this host into VPN mode (NameCheap FastVPN or any .ovpn) and back
 .RB [ \-\-backend
 .BR nm | openvpn ]
 .RB [ \-\-block\-ipv6 ]
+.RB [ \-\-kill\-switch ]
 .RB [ \-\-direct
 .IR CIDR ]...
 .RB [ \-\-refresh ]
@@ -40,6 +41,8 @@ net-vpn \- put this host into VPN mode (NameCheap FastVPN or any .ovpn) and back
 .br
 .B net-vpn remove
 .I NAME
+.br
+.B net-vpn watch
 .SH DESCRIPTION
 .B net-vpn
 switches a host's IPv4 traffic onto a commercial VPN and back.
@@ -60,9 +63,13 @@ needs.
 For any other provider, pass its client config with
 .BR \-\-ovpn .
 .PP
-VPN mode is not persistent. It lasts until
+VPN mode lasts until
 .B stop
-or a reboot.
+or a reboot. While it is on, a watchdog brings a dropped tunnel back up, and
+a config set up with
+.B \-\-kill\-switch
+lets no traffic out except through the tunnel (see
+.BR "WATCHDOG AND KILL SWITCH" ).
 .SH CREDENTIALS
 NameCheap's manual (Linux and router) setup uses the FastVPN
 .I network
@@ -157,6 +164,85 @@ is installed when
 runs. Otherwise lookups keep going to the old resolver, and
 .B setup
 warns about it.
+.SH WATCHDOG AND KILL SWITCH
+Three layers keep VPN mode on once
+.B start
+has turned it on.
+.TP
+.B NetworkManager persistence
+NM profiles are made with
+.BR vpn.persistent ,
+so NetworkManager keeps reconnecting one across link changes and short
+outages instead of dropping it. Profiles made before net-vpn set this get it
+at their next
+.BR start .
+openvpn itself also reconnects a stalled tunnel, to another of the
+location's servers when the server asks it to check the link.
+.TP
+.B Watchdog
+.B start
+records the config in
+.I /run/net-vpn/mode
+and creates a transient systemd timer,
+.BR net-vpn-watch.timer ,
+that runs
+.B net-vpn watch
+every 20 s. When the config is not up, the watchdog brings it up again. That
+happens after NetworkManager gave up, after a wake from sleep (NetworkManager
+takes VPNs down for sleep), or after the VPN was turned off from the desktop
+menu. The tunnel counts as working when the default route goes through it
+and it passes packets: its gateway answers a ping, or (for a gateway that
+ignores pings) a TCP connection through it to 1.1.1.1:443 opens. A config
+that is up without a working tunnel is restarted after 90 s while
+NetworkManager is still reconnecting it (no route through the tunnel), and
+after 40 s when the tunnel holds the route but passes nothing. That second
+case is a server that stopped answering: openvpn reconnects by itself, but
+it cannot look up the servers' names while the host's DNS is the VPN's,
+behind the dead tunnel, and the restart gives the LAN's DNS back first. Each try that fails waits longer before
+the next one (20 s, 40 s, 80 s, 160 s, then every 5 minutes). If the server
+refuses the login, the watchdog stops trying, since more tries would only count
+against the account, and
+.B status
+says so. Its messages are in the journal
+.RB ( "journalctl \-u net-vpn-watch" ).
+.B stop
+removes the timer. A reboot removes it too, and VPN mode with it.
+Turning the VPN off from the desktop menu does not end VPN mode: the watchdog
+brings it back. Use
+.BR "net-vpn stop" .
+.TP
+.B Kill switch
+For a config set up with
+.BR \-\-kill\-switch ,
+.B start
+installs the nftables table
+.B inet net_vpn
+and keeps it until
+.BR stop .
+It lets this host's own traffic out only through the tunnel (any
+.B tun
+device), to private, link-local and multicast IPv4 ranges (10/8, 172.16/12,
+192.168/16, 169.254/16, 224/4, the DHCP broadcast), to the
+.B \-\-direct
+ranges and the ssh peers that
+.B start
+kept off the tunnel, and to the config's VPN servers on their OpenVPN port
+and protocol. The servers are looked up through the tunnel's DNS once it is
+up (a location has dozens, and a slow LAN resolver can take a minute over
+them) and kept in
+.IR /run/net-vpn/ NAME .servers .
+So the first
+.B start
+after a boot or a
+.B setup
+puts the table up as soon as the tunnel is up, and later starts and the
+watchdog's restarts put it up before the tunnel. Everything else is
+refused at once, global IPv6 included. So while the tunnel is down, nothing
+reaches the internet, and nothing goes out from the real address. Other
+nftables or iptables rules on the host still apply, and traffic this host
+forwards for containers or virtual machines is not covered.
+.B \-\-no\-kill\-switch
+turns it off again.
 .SH COMMANDS
 .TP
 .BI setup " NAME"
@@ -211,6 +297,15 @@ may hold only the password.
 .BR \-\-backend " nm" | openvpn
 Override the backend choice described above.
 .TP
+.B \-\-kill\-switch
+While VPN mode is on, let traffic out only through the tunnel or to the LAN
+(see
+.BR "WATCHDOG AND KILL SWITCH" ).
+Needs
+.BR nft (8).
+.B \-\-no\-kill\-switch
+turns it off.
+.TP
 .B \-\-block\-ipv6
 While VPN mode is on, add unreachable routes for
 .B ::/1
@@ -255,10 +350,14 @@ range a host route via the gateway it uses now, so the ssh session that ran
 .B start
 survives.
 .B start
-then waits up to 60 s for the tunnel and prints the interface traffic now
-leaves by and the public IPv4 address, which it asks ipinfo.io for (skip that
-with
+then sets the kill switch, if the config has one, waits up to 60 s for the
+tunnel, turns on the watchdog, and prints the interface traffic now leaves by
+and the public IPv4 address, which it asks ipinfo.io for (skip that with
 .BR \-\-no\-ip ).
+For a config that is already up, for example from the desktop menu or an older
+net-vpn,
+.B start
+adds the kill switch and the watchdog to it as it is, without restarting it.
 Without a login it stops before touching anything, and says which entry to
 add. When the server refuses the login, it says so first, naming the user and
 the file it came from, then that NameCheap wants the network credentials;
@@ -266,11 +365,12 @@ NetworkManager's own message for this case, "No valid secrets", follows
 among the details.
 .TP
 .BR stop " [" \fINAME\fR "]"
-Turn VPN mode off and remove the routes that
+Turn VPN mode off: stop the config, remove the routes that
 .B start
-added. With no
+added, the kill switch and the watchdog. With no
 .IR NAME ,
-it stops whichever config is up.
+it stops whichever config is up, and ends VPN mode even when its tunnel is down
+and the watchdog is still bringing it back.
 It returns once the default route has left the tunnel (NetworkManager
 removes it a moment after the connection goes down), waiting up to 5 s,
 so the interface it then names is the one traffic really leaves by; a
@@ -279,7 +379,9 @@ that stops another config first waits the same way before keeping the ssh
 peers off the new tunnel.
 .TP
 .B status
-Show the configs, which one is up, the interface traffic leaves by, the
+Show the configs, which one is up, whether its tunnel is down and the watchdog
+is bringing it back (or has stopped trying), how often the watchdog has brought
+it back, whether the kill switch is on, the interface traffic leaves by, the
 ranges kept off the tunnel, and the public IPv4 address (skip that with
 .BR \-\-no\-ip ).
 Does not need root; as root it also shows each config's login (the username
@@ -293,6 +395,10 @@ List NameCheap locations, all of them or those matching
 .I PATTERN
 (matched as for
 .BR \-\-location ).
+.TP
+.B watch
+One watchdog round, as the timer runs it every 20 s while VPN mode is on. It
+is harmless to run by hand, and does nothing while VPN mode is off.
 .TP
 .BI remove " NAME"
 Stop the config if it is up, then delete its profile or unit config, its
@@ -355,6 +461,23 @@ Routes that
 .B start
 added, removed again by
 .BR stop .
+.TP
+.IR /run/net-vpn/ NAME .servers
+The addresses of the config's VPN servers, as the kill switch last let them
+through.
+.TP
+.I /run/net-vpn/mode
+The config VPN mode is on for, and the watchdog's record of the tunnel
+(when it went down, tries, restarts, the last error).
+.TP
+.B net-vpn-watch.timer
+The watchdog: a transient systemd timer and service, made by
+.B start
+and removed by
+.BR stop .
+.TP
+.B table inet net_vpn
+The kill switch's nftables table.
 .TP
 .I /var/cache/net-mgr/vpn/namecheap/
 Cached server bundle (under

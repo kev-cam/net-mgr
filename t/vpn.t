@@ -1,6 +1,7 @@
 #!/usr/bin/perl
 # NetMgr::Vpn pure parts: location matching, the two .ovpn renderings, NM
-# keyfile edits, and the route/ss parsers net-vpn start relies on. The system
+# keyfile edits, the route/ss parsers net-vpn start relies on, server lists,
+# the kill switch's nft script and the watchdog's decisions. The system
 # side (nmcli, openvpn-client@, ip route) needs root and a real account.
 use strict;
 use warnings;
@@ -172,5 +173,64 @@ ok(NetMgr::Vpn::valid_cidr4('203.0.113.9'), 'bare address');
 ok(!NetMgr::Vpn::valid_cidr4('203.0.113.0/33'), 'bad length');
 ok(!NetMgr::Vpn::valid_cidr4('256.0.0.1'), 'bad octet');
 ok(!NetMgr::Vpn::valid_cidr4('2001:db8::/32'), 'IPv6 refused');
+
+# ---- server lists
+my $ov = "client\nproto udp\nport 1195\nremote a.example 1194\nremote b.example\n"
+       . "remote c.example 443 tcp-client\n  remote d.example 53 udp4\n#remote e.example\n";
+is_deeply([ NetMgr::Vpn::remotes_from_ovpn($ov) ],
+          [ [ 'a.example', 1194, 'udp' ], [ 'b.example', 1195, 'udp' ],
+            [ 'c.example', 443, 'tcp' ], [ 'd.example', 53, 'udp' ] ],
+          'ovpn remotes: own port/proto, else the port and proto directives');
+is_deeply([ NetMgr::Vpn::remotes_from_ovpn("proto tcp\nremote x 443\n") ], [ [ 'x', 443, 'tcp' ] ],
+          'ovpn: proto tcp is the default for remotes without one');
+my $nmkf = "[vpn]\nremote=lon-a16.vpn.wlvpn.com:1194, lon-a17.vpn.wlvpn.com:1194, 192.0.2.7\n"
+         . "service-type=org.freedesktop.NetworkManager.openvpn\n[ipv4]\nmethod=auto\n";
+is_deeply([ NetMgr::Vpn::remotes_from_keyfile($nmkf) ],
+          [ [ 'lon-a16.vpn.wlvpn.com', 1194, 'udp' ], [ 'lon-a17.vpn.wlvpn.com', 1194, 'udp' ],
+            [ '192.0.2.7', 1194, 'udp' ] ], 'NM keyfile remotes, comma separated');
+is_deeply([ NetMgr::Vpn::remotes_from_keyfile("[vpn]\nport=443\nproto-tcp=yes\nremote=h1 h2:8443:udp\n") ],
+          [ [ 'h1', 443, 'tcp' ], [ 'h2', 8443, 'udp' ] ], 'NM keyfile: port= and proto-tcp= defaults, per-remote override');
+is_deeply([ NetMgr::Vpn::remotes_from_keyfile("[vpn]\nservice-type=x\n") ], [], 'NM keyfile without remotes');
+
+# ---- kill switch
+my $ks = NetMgr::Vpn::render_killswitch(
+    servers => [ [ '185.91.122.231', 1194, 'udp' ], [ '185.91.122.231', 1194, 'udp' ],
+                 [ '185.91.122.33', 443, 'tcp' ], [ 'lon-a05.example', 1194, 'udp' ] ],
+    allow4  => [ '203.0.113.9/32', '192.168.15.0/24', 'junk' ]);
+like($ks, qr/\A# net-vpn kill switch[^\n]*\ntable inet net_vpn\ndelete table inet net_vpn\ntable inet net_vpn \{\n/m,
+     'replaces the table in one transaction (add, delete, define)');
+like($ks, qr/set open4 \{\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = \{ 10\.0\.0\.0\/8, 172\.16\.0\.0\/12, 192\.168\.0\.0\/16, 169\.254\.0\.0\/16, 224\.0\.0\.0\/4, 255\.255\.255\.255\/32, 203\.0\.113\.9\/32, 192\.168\.15\.0\/24 \}/,
+     'open4: LAN ranges plus extras, overlaps left to auto-merge, junk dropped');
+like($ks, qr/set vpn_udp \{\n\t\ttype ipv4_addr \. inet_service\n\t\telements = \{ 185\.91\.122\.231 \. 1194 \}\n/,
+     'udp servers deduped; an unresolved name is not a server');
+like($ks, qr/set vpn_tcp \{\n\t\ttype ipv4_addr \. inet_service\n\t\telements = \{ 185\.91\.122\.33 \. 443 \}\n/, 'tcp servers');
+like($ks, qr/oifname "lo" accept\n\t\toifname "tun\*" accept\n\t\tip daddr \@open4 accept\n\t\tip daddr \. udp dport \@vpn_udp accept\n\t\tip daddr \. tcp dport \@vpn_tcp accept\n\t\tip6 daddr \{ ::1\/128, fe80::\/10, fc00::\/7, ff00::\/8 \} accept\n\t\tcounter reject with icmpx admin-prohibited\n/,
+     'chain: loopback, tunnel, LAN, servers, local IPv6, then refuse');
+like($ks, qr/type filter hook output priority filter; policy accept;/, 'output hook, accepting by default (refusal is the last rule)');
+my $ks0 = NetMgr::Vpn::render_killswitch();
+like($ks0, qr/set vpn_udp \{\n\t\ttype ipv4_addr \. inet_service\n\t\}\n/, 'no servers: an empty set, no elements line');
+unlike($ks0, qr/elements = \{\s*\}/, 'never an empty elements list (nft rejects it)');
+
+# ---- watchdog
+my %h = (now => 1000);
+is(NetMgr::Vpn::watch_decide(%h, active => 1, healthy => 1, state => { gave_up => 1 }), 'ok', 'healthy is ok, whatever came before');
+is(NetMgr::Vpn::watch_decide(%h, active => 0, healthy => 0, state => {}), 'up', 'nothing active: up at once');
+is(NetMgr::Vpn::watch_decide(%h, active => 0, healthy => 0, state => { gave_up => 1 }), 'none', 'gave up: nothing');
+is(NetMgr::Vpn::watch_decide(%h, active => 0, healthy => 0, state => { next_try => 1001 }), 'wait', 'backing off');
+is(NetMgr::Vpn::watch_decide(%h, active => 0, healthy => 0, state => { next_try => 1000 }), 'up', 'backoff over');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, healthy => 0, state => {}), 'wait', 'NM reconnecting: grace starts now');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, healthy => 0, state => { down_since => 911 }), 'wait', '...89 s in: still waiting');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, healthy => 0, state => { down_since => 910 }), 'bounce', '...90 s: bounce it');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, healthy => 0, state => { down_since => 0, next_try => 1200 }), 'wait',
+   'a bounce waits out the backoff too');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, routed => 1, healthy => 0, state => { down_since => 961 }), 'wait',
+   'routed but passing nothing: 39 s in, waiting');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, routed => 1, healthy => 0, state => { down_since => 960 }), 'bounce',
+   '...40 s: bounce (openvpn cannot reconnect by itself with DNS behind the dead tunnel)');
+is_deeply([ map { NetMgr::Vpn::watch_backoff($_) } 0 .. 7 ], [ 20, 20, 40, 80, 160, 300, 300, 300 ], 'backoff 20 s doubling to 300 s');
+my $st = NetMgr::Vpn::format_state({ name => 'london', last_error => "a\nb", tries => 2, 'Bad-Key' => 1, empty => '' });
+is($st, "# net-vpn: VPN mode state (net-vpn start / stop / watch)\nlast_error=a b\nname=london\ntries=2\n",
+   'state file: sorted, one line per value, bad keys and empties dropped');
+is_deeply(NetMgr::Vpn::parse_meta($st), { last_error => 'a b', name => 'london', tries => 2 }, '...and read back');
 
 done_testing;

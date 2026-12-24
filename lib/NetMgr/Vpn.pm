@@ -1,8 +1,9 @@
 package NetMgr::Vpn;
 # Pure parts of net-vpn: the provider's server bundle, location matching, the
 # two renderings of a provider .ovpn (an openvpn-client@ unit config, and the
-# file handed to NetworkManager's importer), NM keyfile edits, and parsing of
-# `ip route get` / `ss` output. No system calls here — bin/net-vpn does those —
+# file handed to NetworkManager's importer), NM keyfile edits, parsing of
+# `ip route get` / `ss` output, a config's server list, the kill switch's
+# nftables rules and the watchdog's decisions. No system calls here — bin/net-vpn does those —
 # so all of it is exercised by t/vpn.t without root or a network.
 #
 # NameCheap FastVPN (a WLVPN reseller) is OpenVPN on Linux: one .ovpn per city
@@ -187,7 +188,7 @@ sub keyfile_get {
 }
 
 # Per-config metadata, /etc/net-mgr/vpn/NAME.conf: flat key=value.
-our @META_KEYS = qw(provider location proto source backend secret block_ipv6 direct);
+our @META_KEYS = qw(provider location proto source backend secret block_ipv6 kill_switch direct);
 
 sub parse_meta {
     my ($text) = @_;
@@ -261,6 +262,144 @@ sub valid_cidr4 {
     return 0 if grep { $_ > 255 } $1, $2, $3, $4;
     return 0 if defined $5 && $5 > 32;
     return 1;
+}
+
+# ---- the servers a config connects to: ([host, port, proto], ...)
+
+sub _proto { ($_[0] // '') =~ /\Atcp/i ? 'tcp' : 'udp' }    # tcp-client, udp4, ...
+
+# From an OpenVPN config: `remote HOST [PORT] [PROTO]`, with `port` and
+# `proto` as the defaults.
+sub remotes_from_ovpn {
+    my ($text) = @_;
+    my $port  = ($text // '') =~ /^[ \t]*port[ \t]+(\d+)/m  ? $1 : 1194;
+    my $proto = ($text // '') =~ /^[ \t]*proto[ \t]+(\S+)/m ? _proto($1) : 'udp';
+    my @r;
+    for my $l (split /\r?\n/, $text // '') {
+        next unless $l =~ /\A[ \t]*remote[ \t]+(\S+)(?:[ \t]+(\d+))?(?:[ \t]+(\S+))?/;
+        push @r, [ $1, $2 // $port, defined $3 ? _proto($3) : $proto ];
+    }
+    return @r;
+}
+
+# From an NM openvpn keyfile: [vpn] remote=HOST[:PORT[:PROTO]], ... with
+# port= and proto-tcp= as the defaults.
+sub remotes_from_keyfile {
+    my ($kf) = @_;
+    my $port  = keyfile_get($kf, 'vpn', 'port') // 1194;
+    my $proto = (keyfile_get($kf, 'vpn', 'proto-tcp') // '') eq 'yes' ? 'tcp' : 'udp';
+    my @r;
+    for my $e (split /[,\s]+/, keyfile_get($kf, 'vpn', 'remote') // '') {
+        next unless length $e;
+        my ($h, $p, $pr) = split /:/, $e, 3;
+        next unless length($h // '');
+        push @r, [ $h, (defined $p && $p =~ /\A\d+\z/ ? $p : $port),
+                   (defined $pr ? _proto($pr) : $proto) ];
+    }
+    return @r;
+}
+
+# ---- kill switch (nftables)
+#
+# While VPN mode is on for a config with kill_switch=1, table inet net_vpn
+# lets this host's own traffic leave only through the tunnel (tun*), to the
+# ranges below and the extra ALLOW4 ones (--direct, pinned ssh peers), or to
+# the config's VPN servers on their OpenVPN port and protocol. Everything else
+# is refused at once (so programs fail rather than hang), global IPv6 included,
+# which the provider does not carry anyway.
+
+our $KS_TABLE = 'net_vpn';
+# The LAN however it is numbered, link-local, multicast, the DHCP broadcast.
+our @KS_OPEN4 = qw(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16
+                   224.0.0.0/4 255.255.255.255/32);
+our @KS_OPEN6 = qw(::1/128 fe80::/10 fc00::/7 ff00::/8);
+
+# The nft script that (re)creates the table in one transaction: SERVERS are
+# [ip, port, proto] (resolved addresses), ALLOW4 more IPv4 CIDRs.
+sub render_killswitch {
+    my (%a) = @_;
+    my %seen;
+    my @open4 = grep { valid_cidr4($_) && !$seen{$_}++ } @KS_OPEN4, @{ $a{allow4} // [] };
+    my %srv = (udp => [], tcp => []);
+    my %dup;
+    for my $s (@{ $a{servers} // [] }) {
+        my ($ip, $port, $proto) = @$s;
+        next unless valid_cidr4($ip) && $ip !~ m{/} && ($port // '') =~ /\A\d+\z/;
+        my $p = _proto($proto);
+        push @{ $srv{$p} }, "$ip . $port" unless $dup{"$p $ip $port"}++;
+    }
+    my $set = sub {
+        my ($name, $type, $flags, @e) = @_;
+        return "\tset $name {\n\t\ttype $type\n" . ($flags ? "\t\tflags interval\n\t\tauto-merge\n" : '')
+             . (@e ? "\t\telements = { " . join(', ', @e) . " }\n" : '') . "\t}\n";
+    };
+    return "# net-vpn kill switch — written by net-vpn start, removed by net-vpn stop\n"
+         . "table inet $KS_TABLE\ndelete table inet $KS_TABLE\n"
+         . "table inet $KS_TABLE {\n"
+         . $set->('open4', 'ipv4_addr', 1, @open4)
+         . $set->('vpn_udp', 'ipv4_addr . inet_service', 0, @{ $srv{udp} })
+         . $set->('vpn_tcp', 'ipv4_addr . inet_service', 0, @{ $srv{tcp} })
+         . "\tchain output {\n"
+         . "\t\ttype filter hook output priority filter; policy accept;\n"
+         . "\t\toifname \"lo\" accept\n"
+         . "\t\toifname \"tun*\" accept\n"
+         . "\t\tip daddr \@open4 accept\n"
+         . "\t\tip daddr . udp dport \@vpn_udp accept\n"
+         . "\t\tip daddr . tcp dport \@vpn_tcp accept\n"
+         . "\t\tip6 daddr { " . join(', ', @KS_OPEN6) . " } accept\n"
+         . "\t\tcounter reject with icmpx admin-prohibited\n"
+         . "\t}\n}\n";
+}
+
+# ---- watchdog
+#
+# What `net-vpn watch` does next for the config VPN mode is on for, from what
+# it sees now (ACTIVE: NM or systemd has the connection up or coming up;
+# HEALTHY: it is active, the default route goes through a tun device, and the
+# tunnel passes packets) and
+# its state from earlier runs (down_since, next_try, gave_up):
+#   ok      the tunnel carries the traffic
+#   none    it gave up (the server refused the login); only start or stop end that
+#   wait    backing off after a failed try, or still within the grace: NM
+#           reconnecting by itself gets $WATCH_GRACE seconds; a tunnel that
+#           holds the route (ROUTED) but passes nothing gets $WATCH_STALL_GRACE,
+#           since openvpn's own reconnect cannot look up its servers while the
+#           host's DNS is behind that tunnel
+#   up      nothing is active: bring the config up
+#   bounce  active but without a working tunnel past the grace: down, then up
+our $WATCH_GRACE       = 90;
+our $WATCH_STALL_GRACE = 40;
+
+sub watch_decide {
+    my (%a) = @_;
+    my $s = $a{state} // {};
+    return 'ok' if $a{healthy};
+    return 'none' if $s->{gave_up};
+    return 'wait' if ($s->{next_try} // 0) > $a{now};
+    return 'up' unless $a{active};
+    my $since = $s->{down_since} // $a{now};
+    return $a{now} - $since >= ($a{routed} ? $WATCH_STALL_GRACE : $WATCH_GRACE) ? 'bounce' : 'wait';
+}
+
+# Seconds to wait after the Nth failed try in a row: 20, 40, 80, 160, then 300.
+sub watch_backoff {
+    my ($n) = @_;
+    $n = 1 unless ($n // 0) >= 1;
+    my $d = 20 * 2 ** ($n - 1);
+    return $d > 300 ? 300 : $d;
+}
+
+# The VPN-mode state file ($RUN/mode): flat key=value, one line each, read
+# back with parse_meta.
+sub format_state {
+    my ($s) = @_;
+    my $out = "# net-vpn: VPN mode state (net-vpn start / stop / watch)\n";
+    for my $k (sort keys %$s) {
+        next unless $k =~ /\A[a-z_0-9]+\z/ && defined $s->{$k} && length $s->{$k};
+        (my $v = $s->{$k}) =~ s/[\r\n]+/ /g;
+        $out .= "$k=$v\n";
+    }
+    return $out;
 }
 
 1;

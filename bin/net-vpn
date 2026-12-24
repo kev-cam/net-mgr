@@ -19,7 +19,14 @@
 #            NM; DNS goes through openvpn-systemd-resolved or resolvconf when
 #            one is installed, otherwise lookups keep using the old resolver.
 #
-# VPN mode is not persistent: it lasts until `stop` or a reboot.
+# VPN mode lasts until `stop` or a reboot. While it is on, a watchdog (a
+# transient systemd timer, net-vpn-watch, running `net-vpn watch` every 20 s)
+# brings a dropped tunnel back: after NetworkManager gives up, the uplink goes
+# away, or the machine wakes from sleep. NM profiles are also persistent, so
+# NM itself retries across short outages. `setup --kill-switch` adds an
+# nftables table while VPN mode is on that lets traffic out only through the
+# tunnel (and to the LAN), so a dropped tunnel stops traffic rather than
+# sending it from the real address.
 #
 # What a full-tunnel VPN breaks, and what start does about it:
 #   - inbound connections from outside the LAN (a port forward, an ssh from
@@ -39,6 +46,8 @@ use warnings;
 use Getopt::Long qw(GetOptionsFromArray :config no_ignore_case bundling);
 use File::Path qw(make_path remove_tree);
 use File::Temp qw(tempdir);
+use Fcntl qw(:flock);
+use Socket ();
 use IO::Uncompress::Unzip qw($UnzipError);
 use Time::HiRes ();
 use FindBin;
@@ -50,6 +59,7 @@ my $ETC   = $ENV{NET_VPN_ETC} // '/etc/net-mgr/vpn';
 my $RUN   = $ENV{NET_VPN_RUN} // '/run/net-vpn';
 my $OVPN_CLIENT_DIR = '/etc/openvpn/client';
 my $BUNDLE_MAX_AGE_DAYS = 30;
+my $WATCH_UNIT = 'net-vpn-watch';          # the watchdog's transient timer and service
 
 sub usage {
     return <<'EOT';
@@ -66,6 +76,8 @@ Usage:
                                  file with a 'machine vpn-NAME' entry
       --backend nm|openvpn       default: nm when NetworkManager is running
       --block-ipv6               make global IPv6 unreachable in VPN mode
+      --kill-switch              in VPN mode, let traffic out only through the
+                                 tunnel or to the LAN (--no-kill-switch: off)
       --direct CIDR              keep CIDR on the normal uplink (repeatable)
       --refresh                  re-download the provider's server list
       --dry-run, -n              show what would be written; change nothing
@@ -75,6 +87,9 @@ Usage:
   net-vpn list                   configs only
   net-vpn locations [PATTERN] [--tcp] [--refresh]
   net-vpn remove NAME            stop and delete config NAME
+  net-vpn watch                  one watchdog check (run every 20 s in VPN mode)
+
+While VPN mode is on, a watchdog brings a dropped tunnel back up.
 
 NameCheap credentials are the FastVPN *network* username and password from the
 FastVPN account panel (needed for manual/router/Linux setups) — not your
@@ -103,6 +118,7 @@ my %dispatch = (
     list      => \&cmd_list,
     locations => \&cmd_locations,
     remove    => \&cmd_remove,
+    watch     => \&cmd_watch,
 );
 my $fn = $dispatch{$cmd} or do {
     print STDERR "net-vpn: unknown command '$cmd'\n\n", usage();
@@ -594,6 +610,224 @@ sub public_ip {
     return $out =~ /\A[0-9.]+\z/ ? $out : undef;
 }
 
+# Whether the default route goes through a tun device: the tunnel is carrying
+# the traffic.
+sub tunnel_up {
+    my $dev = egress_dev();
+    return defined $dev && -e "/sys/class/net/$dev/tun_flags";
+}
+
+# Whether the tunnel passes packets: its gateway answers a ping, or (for one
+# that ignores pings) a TCP connect through it to NET_VPN_PROBE (1.1.1.1:443)
+# works. A dead server leaves the tunnel's route in place while openvpn
+# reconnects, and that reconnect cannot even look up the servers' names: the
+# host's DNS is the VPN's, behind the dead tunnel. Only a restart, which gives
+# the LAN's DNS back first, gets it out of that.
+sub tunnel_passes {
+    my $r = egress_route() // return 0;
+    return 1 if $r->{via} && have('ping')
+             && run_ok('ping', '-n', '-q', '-c', '3', '-i', '0.3', '-W', '2', $r->{via});
+    my ($host, $port) = split /:/, $ENV{NET_VPN_PROBE} // '1.1.1.1:443';
+    require IO::Socket::INET;
+    return IO::Socket::INET->new(PeerAddr => $host, PeerPort => $port, Proto => 'tcp', Timeout => 3) ? 1 : 0;
+}
+
+# An NM profile that NM keeps trying to reconnect across link changes and
+# outages, until it is taken down on purpose (vpn.persistent). Profiles made
+# before net-vpn set it get it here, before they are next brought up.
+sub nm_ensure_persistent {
+    my ($m) = @_;
+    return undef unless ($m->{backend} // '') eq 'nm';
+    my $id = NetMgr::Vpn::nm_id($m->{name});
+    my ($c) = grep { $_->{name} eq $id } nm_connections();
+    return "no NetworkManager profile $id (rerun setup)" unless $c && $c->{file};
+    my $kf = slurp($c->{file}) // return "read $c->{file}: $!";
+    return undef if (NetMgr::Vpn::keyfile_get($kf, 'vpn', 'persistent') // '') eq 'true';
+    spew($c->{file}, NetMgr::Vpn::keyfile_set($kf, 'vpn', [ persistent => 'true' ]), 0600);
+    my ($out, $rc) = capture('nmcli', 'connection', 'load', $c->{file});
+    return $rc ? "nmcli connection load $c->{file} failed:\n$out" : undef;
+}
+
+# ---------------------------------------------------------------- VPN mode, watchdog, kill switch
+#
+# start writes $RUN/mode naming the config VPN mode is on for, with the
+# watchdog's bookkeeping (restarts, down_since, tries, next_try, gave_up,
+# last_error); stop, and setup or remove of that config, delete it. $RUN is
+# a tmpfs, so a reboot ends VPN mode. start, stop, setup and remove take
+# $RUN/.lock; watch only tries it, and skips a round when one of them holds it.
+
+
+sub mode_path { "$RUN/mode" }
+
+sub read_mode {
+    my $t = slurp(mode_path()) // return undef;
+    my $s = NetMgr::Vpn::parse_meta($t);
+    return length($s->{name} // '') ? $s : undef;
+}
+
+sub write_mode {
+    my ($s) = @_;
+    make_path($RUN, { mode => 0755 });
+    spew(mode_path(), NetMgr::Vpn::format_state($s), 0644);
+}
+
+sub take_lock {
+    my ($try) = @_;
+    make_path($RUN, { mode => 0755 });
+    open my $fh, '>>', "$RUN/.lock" or die_msg("open $RUN/.lock: $!");
+    return flock($fh, LOCK_EX | ($try ? LOCK_NB : 0)) ? $fh : undef;
+}
+
+# The watchdog: a transient timer (gone at reboot, like VPN mode) that runs
+# this same net-vpn's `watch` every 20 s. Returns undef, or why there is none.
+sub watchdog_on {
+    my $run = have('systemd-run') or return 'systemd-run not found';
+    watchdog_off();
+    my @env = map { "--setenv=$_=$ENV{$_}" }
+              grep { defined $ENV{$_} } qw(NET_VPN_ETC NET_VPN_RUN NET_VPN_CACHE NET_VPN_PROBE NET_MGR_SECRETS_DIR);
+    my ($out, $rc) = capture($run, '--quiet', "--unit=$WATCH_UNIT",
+        '--description=net-vpn watchdog: bring a dropped VPN tunnel back',
+        '--on-active=20s', '--on-unit-active=20s', '--timer-property=AccuracySec=2s', @env,
+        "$FindBin::RealBin/$FindBin::RealScript", 'watch');
+    $out =~ s/\s+\z//;
+    return $rc ? "systemd-run failed: $out" : undef;
+}
+
+# From inside the watch service (SELF) only the timer goes, without waiting:
+# stopping the service would end the run that asks.
+sub watchdog_off {
+    my ($self) = @_;
+    return unless have('systemctl');
+    if ($self) { run_ok('systemctl', 'stop', '--no-block', "$WATCH_UNIT.timer"); return }
+    run_ok('systemctl', 'stop', "$WATCH_UNIT.timer", "$WATCH_UNIT.service");
+    run_ok('systemctl', 'reset-failed', "$WATCH_UNIT.timer", "$WATCH_UNIT.service");
+}
+
+sub watchdog_running {
+    return 0 unless have('systemctl');
+    my ($st) = capture('systemctl', 'is-active', "$WATCH_UNIT.timer");
+    return $st =~ /\Aactive/ ? 1 : 0;
+}
+
+# Config M's VPN servers as [ip, port, proto]: the remotes of its NM profile
+# or openvpn config, resolved to IPv4 addresses.
+sub vpn_servers {
+    my ($m) = @_;
+    my @r;
+    if (($m->{backend} // '') eq 'nm') {
+        my ($c) = grep { $_->{name} eq NetMgr::Vpn::nm_id($m->{name}) } nm_connections();
+        my $kf = $c && $c->{file} ? slurp($c->{file}) : undef;
+        @r = NetMgr::Vpn::remotes_from_keyfile($kf) if defined $kf;
+    } else {
+        my $t = slurp("$OVPN_CLIENT_DIR/net-vpn-$m->{name}.conf");
+        @r = NetMgr::Vpn::remotes_from_ovpn($t) if defined $t;
+    }
+    my (%ips, %seen, @out);
+    for my $r (@r) {
+        my ($h, $port, $proto) = @$r;
+        $ips{$h} //= [ NetMgr::Vpn::valid_cidr4($h) && $h !~ m{/} ? ($h) : resolve4($h) ];
+        push @out, map { [ $_, $port, $proto ] } grep { !$seen{"$_ $port $proto"}++ } @{ $ips{$h} };
+    }
+    return @out;
+}
+
+sub resolve4 {
+    my ($h) = @_;
+    my ($err, @res) = Socket::getaddrinfo($h, undef,
+        { family => Socket::AF_INET(), socktype => Socket::SOCK_DGRAM() });
+    return () if $err;
+    my %seen;
+    return grep { !$seen{$_}++ }
+           map { Socket::inet_ntoa((Socket::unpack_sockaddr_in($_->{addr}))[1]) } @res;
+}
+
+# The addresses config M's servers had when last looked up, kept in
+# $RUN/NAME.servers ("ip port proto" lines). A location has dozens of servers,
+# and looking them all up through a LAN resolver that drops some queries can
+# take a minute; through the tunnel's DNS it takes a moment. So start and
+# watch look them up once the tunnel is up (RESOLVE), and use this list to put
+# the kill switch up before it.
+sub servers_path { "$RUN/$_[0].servers" }
+
+sub saved_servers {
+    my ($name) = @_;
+    return map { [ split ' ' ] } grep { /\A\S+ \d+ (?:udp|tcp)\z/ } split /
+/, slurp(servers_path($name)) // '';
+}
+
+# Install (or refresh) the kill switch for config M, from its servers looked
+# up now (RESOLVE) or the saved list. With no servers at all, an existing
+# table is kept, and STRICT (start, which can still back out) makes it an
+# error; otherwise a table without servers goes in: traffic stays blocked
+# rather than leaking. Returns undef, or why not.
+sub killswitch_on {
+    my ($m, %o) = @_;
+    my $nft = have('nft') or return 'nft not found (apt install nftables)';
+    my @srv = $o{resolve} ? vpn_servers($m) : ();
+    if (@srv) {
+        make_path($RUN, { mode => 0755 });
+        spew(servers_path($m->{name}), join('', map { "@$_\n" } @srv), 0644);
+    } else {
+        @srv = saved_servers($m->{name});
+    }
+    unless (@srv) {
+        return 'none of its VPN servers resolve' if $o{strict};
+        return undef if killswitch_active();
+    }
+    my @allow = ((split /\s*,\s*/, $m->{direct} // ''),
+                 map { /\A-4 (\S+)/ ? $1 : () } split /\n/, slurp(route_state($m->{name})) // '');
+    my $tmp = tempdir('net-vpn.XXXXXX', TMPDIR => 1, CLEANUP => 1);
+    spew("$tmp/killswitch.nft", NetMgr::Vpn::render_killswitch(servers => \@srv, allow4 => \@allow), 0600);
+    my ($out, $rc) = capture($nft, '-f', "$tmp/killswitch.nft");
+    return $rc ? "nft -f failed:\n$out" : undef;
+}
+
+sub killswitch_active {
+    my $nft = have('nft') or return 0;
+    return run_ok($nft, 'list', 'table', 'inet', $NetMgr::Vpn::KS_TABLE);
+}
+
+sub killswitch_off {
+    run_ok('nft', 'delete', 'table', 'inet', $NetMgr::Vpn::KS_TABLE) if killswitch_active();
+}
+
+# VPN mode off without touching the backend: the watchdog, the kill switch,
+# the wanted config's pinned routes, the mode file. Callers stop what is up.
+# KEEP_KS leaves the kill switch for a caller about to replace it (one nft
+# transaction), so a config being restarted never has a moment without it.
+sub release_mode {
+    my (%o) = @_;
+    watchdog_off();
+    my $s = read_mode();
+    unpin_routes($s->{name}) if $s && NetMgr::Vpn::valid_name($s->{name});
+    killswitch_off() unless $o{keep_ks};
+    unlink mode_path();
+    return $s;
+}
+
+# For config M, now up: its kill switch (or none), the mode file (kept when
+# it already names M) and the watchdog. Returns what it could not do.
+sub arm_mode {
+    my ($m) = @_;
+    my @warn;
+    if ($m->{kill_switch}) {
+        my $err = killswitch_on($m, resolve => 1);
+        push @warn, "no kill switch: $err" if $err;
+    } else {
+        killswitch_off();
+    }
+    # The same config keeps its restart count; what it saw while down goes.
+    my $s = read_mode();
+    if ($s && $s->{name} eq $m->{name}) {
+        delete @$s{qw(down_since tries next_try last_error gave_up)};
+    } else {
+        $s = { name => $m->{name}, started => time, restarts => 0 };
+    }
+    write_mode($s);
+    if (my $err = watchdog_on()) { push @warn, "no watchdog ($err): a dropped tunnel stays down" }
+    return @warn;
+}
+
 # ---------------------------------------------------------------- setup
 
 sub prompt_tty {
@@ -612,7 +846,7 @@ sub cmd_setup {
     my @args = @_;
     my %o = (direct => []);
     GetOptionsFromArray(\@args, \%o, 'location|l=s', 'tcp', 'udp', 'provider=s', 'ovpn=s',
-        'user|u=s', 'password-file=s', 'backend=s', 'block-ipv6!', 'direct=s@',
+        'user|u=s', 'password-file=s', 'backend=s', 'block-ipv6!', 'kill-switch!', 'direct=s@',
         'refresh', 'dry-run|n') or exit 2;
     my $name = shift @args // die_msg("setup needs a NAME (e.g. net-vpn setup seattle)", 2);
     die_msg("bad config name '$name' (letters, digits, . _ -)", 2)
@@ -678,6 +912,9 @@ sub cmd_setup {
     $m{backend} = $backend;
     $m{block_ipv6} = defined $o{'block-ipv6'} ? ($o{'block-ipv6'} ? 1 : 0)
                    : ($old ? ($old->{block_ipv6} // 0) : 0);
+    $m{kill_switch} = defined $o{'kill-switch'} ? ($o{'kill-switch'} ? 1 : 0)
+                    : ($old ? ($old->{kill_switch} // 0) : 0);
+    die_msg("--kill-switch needs nftables: apt install nftables") if $m{kill_switch} && !have('nft');
     if (@{ $o{direct} }) {
         my @d = map { split /\s*,\s*/ } @{ $o{direct} };
         NetMgr::Vpn::valid_cidr4($_) or die_msg("--direct '$_' is not an IPv4 address/CIDR", 2) for @d;
@@ -794,11 +1031,17 @@ sub cmd_setup {
         return 0;
     }
 
-    # Redoing a config that is up: take it down first, it is about to change.
-    if ($old && is_active($old)) {
-        print "net-vpn: $name is up; stopping it to apply the new config\n";
-        stop_one($old);
+    # Redoing a config that is up, or that VPN mode is on for: take it down
+    # first, it is about to change. That ends VPN mode, as stop would.
+    watchdog_off();
+    my $lock = take_lock();
+    my $mode = read_mode();
+    if ($old && (is_active($old) || ($mode && $mode->{name} eq $name))) {
+        print "net-vpn: VPN mode is on for $name; ending it to apply the new config\n";
+        stop_one($old) if is_active($old);
+        release_mode() if $mode && $mode->{name} eq $name;
     }
+    watchdog_on() if $mode && $mode->{name} ne $name;
 
     make_path($ETC, { mode => 0755 });
     # Who shared the old login has to be worked out before it changes.
@@ -824,6 +1067,8 @@ sub cmd_setup {
         $kf = NetMgr::Vpn::keyfile_set($kf, 'connection', [ autoconnect => 'false' ]);
         # Prefer the tunnel's DNS over every other link's while it is up.
         $kf = NetMgr::Vpn::keyfile_set($kf, 'ipv4', [ 'dns-priority' => '-50' ]);
+        # NM keeps reconnecting it across link changes and outages.
+        $kf = NetMgr::Vpn::keyfile_set($kf, 'vpn', [ persistent => 'true' ]);
         spew($c->{file}, $kf, 0600);
         my $err = nm_set_creds($name, $user, $pass);
         die_msg($err) if $err;
@@ -838,6 +1083,7 @@ sub cmd_setup {
             . " or resolvconf, then rerun setup.\n" unless $dns;
     }
     spew(meta_path($name), NetMgr::Vpn::format_meta(\%m), 0644);
+    unlink servers_path($name);                    # the location may have changed
 
     # The login is written only now that the backend is set up: a setup that
     # died above leaves netrc as it was, so a rerun still sees who shared it.
@@ -892,8 +1138,16 @@ sub cmd_start {
     GetOptionsFromArray(\@args, \%o, 'no-ip') or exit 2;
     need_root('start');
     my $m = pick_config(shift @args);
+    watchdog_off();
+    my $lock = take_lock();
     if (is_active($m)) {
+        # Up already (by an older net-vpn, or the desktop's menu): VPN mode,
+        # its kill switch and the watchdog take it over as it is.
+        my @warn = arm_mode($m);
         print "net-vpn: $m->{name} is already up — traffic leaves via ", egress(), "\n";
+        print "  kill switch on\n" if $m->{kill_switch} && !grep { /kill switch/ } @warn;
+        print "  watchdog on\n" unless grep { /watchdog/ } @warn;
+        print STDERR "net-vpn: $_\n" for @warn;
         return 0;
     }
 
@@ -906,18 +1160,38 @@ sub cmd_start {
           . "  sudo net-vpn setup $m->{name} --user USERNAME") unless defined $user;
     # The netrc entry may have changed since setup copied it.
     if (my $err = apply_creds($m, $user, $pass)) { die_msg("$m->{name}: $err") }
+    if (my $err = nm_ensure_persistent($m)) { print STDERR "net-vpn: $m->{name}: $err\n" }
 
     for my $other (grep { $_->{name} ne $m->{name} && is_active($_) } all_configs()) {
         print "net-vpn: stopping $other->{name} first\n";
         stop_one($other);
     }
+    # VPN mode as it was (another config, or this one down and being brought
+    # back) ends here. This config's own kill switch stays: it is about to be
+    # replaced, and its servers are the same.
+    my $prev = read_mode();
+    release_mode(keep_ks => $m->{kill_switch} && $prev && $prev->{name} eq $m->{name});
 
     print "net-vpn: VPN mode on — $m->{name}: ", label_of($m), "\n";
     pin_routes($m);
+    # With the servers saved from an earlier start, the kill switch goes up
+    # before the tunnel; else (or another config's) it goes once the tunnel
+    # is up, from its servers looked up through the tunnel's DNS.
+    if ($m->{kill_switch} && saved_servers($m->{name})) {
+        if (my $err = killswitch_on($m)) {
+            unpin_routes($m->{name});
+            killswitch_off();
+            die_msg("$m->{name}: the kill switch could not be set ($err); not starting.\n"
+                  . "  Without it: sudo net-vpn setup $m->{name} --no-kill-switch");
+        }
+    } else {
+        killswitch_off();
+    }
     my ($ok, $out) = backend_up($m);
     unless ($ok) {
         unpin_routes($m->{name});
         unlink runtime_auth_path($m->{name});
+        killswitch_off();
         if (grep { NetMgr::Vpn::auth_refused($_) } split /\n/, $out) {
             # Said first: NM's own line, "No valid secrets", reads as if
             # nothing had been sent.
@@ -936,7 +1210,21 @@ sub cmd_start {
         }
         return 1;
     }
+    if ($m->{kill_switch}) {
+        if (my $err = killswitch_on($m, resolve => 1, strict => 1)) {
+            # Asked for, so no VPN mode without it.
+            stop_one($m);
+            killswitch_off();
+            die_msg("$m->{name}: the kill switch could not be set ($err); stopped it again.\n"
+                  . "  Without it: sudo net-vpn setup $m->{name} --no-kill-switch");
+        }
+    }
+    write_mode({ name => $m->{name}, started => time, restarts => 0 });
+    my $werr = watchdog_on();
     print "net-vpn: up — traffic leaves via ", egress(), "\n";
+    print "  kill switch on: traffic leaves only through the tunnel or to the LAN\n" if $m->{kill_switch};
+    print $werr ? "net-vpn: no watchdog ($werr): a dropped tunnel stays down\n"
+                : "  watchdog on: a dropped tunnel is brought back up\n";
     unless ($o{'no-ip'}) {
         my $ip = public_ip();
         print "net-vpn: public IPv4 is now ", ($ip // '(could not ask ipinfo.io)'), "\n";
@@ -947,26 +1235,137 @@ sub cmd_start {
 sub cmd_stop {
     my @args = @_;
     need_root('stop');
-    my @which = grep { is_active($_) } (@args ? (get_config($args[0])) : all_configs());
-    unpin_routes($args[0]) if @args && !@which;
-    unless (@which) {
-        # Nothing up — but leftover pins from a crashed or rebooted-around run
-        # would still steer traffic, so clear them.
-        if (opendir my $dh, $RUN) {
-            unpin_routes($_) for map { /\A(.+)\.routes\z/ ? $1 : () } readdir $dh;
-            closedir $dh;
-        }
-        print "net-vpn: VPN mode is not on\n";
+    my $named = @args ? get_config($args[0]) : undef;
+    watchdog_off();
+    my $lock = take_lock();
+    my $mode = read_mode();
+    # stop ends VPN mode, unless it names a config VPN mode is not on for.
+    my $ends = !$named || !$mode || $mode->{name} eq $named->{name};
+    my @which = grep { is_active($_) } ($named ? ($named) : all_configs());
+    if (!$ends && !@which) {
+        watchdog_on();
+        print "net-vpn: $named->{name} is not up; VPN mode is on for $mode->{name}\n";
         return 0;
     }
+    unpin_routes($named->{name}) if $named && !@which;
     my $rc = 0;
     for my $m (@which) {
         my ($ok, $out) = stop_one($m);
         if ($ok) { print "net-vpn: VPN mode off — $m->{name} stopped\n" }
         else     { print STDERR "net-vpn: stopping $m->{name}: $out"; $rc = 1 }
     }
+    my $ks = killswitch_active();
+    if ($ends) {
+        release_mode();
+        print "net-vpn: VPN mode off — $mode->{name} was down; the watchdog no longer brings it back\n"
+            if $mode && !grep { $_->{name} eq $mode->{name} } @which;
+        print "  kill switch off\n" if $ks;
+    } else {
+        watchdog_on();
+    }
+    unless (@which || ($ends && ($mode || $ks))) {
+        # Nothing up — but leftover pins from a crashed or rebooted-around run
+        # would still steer traffic, so clear them.
+        if (!$named && opendir my $dh, $RUN) {
+            unpin_routes($_) for map { /\A(.+)\.routes\z/ ? $1 : () } readdir $dh;
+            closedir $dh;
+        }
+        print "net-vpn: VPN mode is not on\n";
+        return 0;
+    }
     print "net-vpn: traffic leaves via ", egress(), "\n";
     return $rc;
+}
+
+# One watchdog round, run every 20 s by the net-vpn-watch timer while VPN mode
+# is on (and harmless by hand). Healthy means the config is up and the default
+# route goes through a tun device; what it does otherwise is
+# NetMgr::Vpn::watch_decide's. Always exits 0, so the timer never fails.
+sub cmd_watch {
+    need_root('watch');
+    my $lock = take_lock(1) or return 0;          # start, stop or another round is at work
+    my $s = read_mode() or do { watchdog_off(1); return 0 };
+    my $m = NetMgr::Vpn::valid_name($s->{name}) ? load_meta($s->{name}) : undef;
+    unless ($m) {
+        print "net-vpn watch: config '$s->{name}' is gone; VPN mode off\n";
+        killswitch_off();
+        unlink mode_path();
+        watchdog_off(1);
+        return 0;
+    }
+    my $now = time;
+    my $active = is_active($m);
+    my $routed = $active && tunnel_up();
+    my $healthy = $routed && tunnel_passes();
+    my $act = NetMgr::Vpn::watch_decide(now => $now, active => $active, routed => $routed,
+                                        healthy => $healthy, state => $s);
+    if ($act eq 'ok') {
+        if (defined $s->{down_since}) {
+            print "net-vpn watch: $m->{name}: the tunnel is back after ", $now - $s->{down_since}, " s\n";
+            delete @$s{qw(down_since tries next_try last_error gave_up)};
+            write_mode($s);
+        }
+        # Someone flushed the ruleset: put the kill switch back.
+        if ($m->{kill_switch} && !killswitch_active()) {
+            my $err = killswitch_on($m);
+            print "net-vpn watch: $m->{name}: kill switch ", ($err ? "missing, not restored: $err" : 'restored'), "\n";
+        }
+        return 0;
+    }
+    unless (defined $s->{down_since}) {
+        $s->{down_since} = $now;
+        print "net-vpn watch: $m->{name}: ",
+              ($routed ? 'the tunnel passes no traffic (its server stopped answering?)'
+             : $active ? 'the tunnel is down (NetworkManager is reconnecting)' : 'the tunnel is down'), "\n";
+        write_mode($s);
+    }
+    return 0 if $act eq 'none' || $act eq 'wait';
+
+    print "net-vpn watch: $m->{name}: down for ", $now - $s->{down_since}, " s; ",
+          ($act eq 'bounce' ? 'restarting it' : 'bringing it back up'), "\n";
+    # Down the way stop does it, waiting for the route to leave the tunnel, so
+    # that the LAN's DNS is back before openvpn looks up the servers again.
+    stop_one($m) if $act eq 'bounce';
+    my ($user, $pass, $from) = creds_for($m);
+    my ($ok, $out, $err) = (0, '');
+    $err = defined $user ? apply_creds($m, $user, $pass) : "no login for $m->{name} any more";
+    unless (defined $err) {
+        if (my $e = nm_ensure_persistent($m)) { print "net-vpn watch: $m->{name}: $e\n" }
+        unpin_routes($m->{name});
+        pin_routes($m);
+        if ($m->{kill_switch}) {
+            # The pins may have changed; the servers are the saved ones.
+            my $e = killswitch_on($m);
+            print "net-vpn watch: $m->{name}: kill switch not refreshed: $e\n" if $e;
+        }
+        ($ok, $out) = backend_up($m);
+        if ($ok && $m->{kill_switch}) {
+            my $e = killswitch_on($m, resolve => 1);
+            print "net-vpn watch: $m->{name}: kill switch servers not refreshed: $e\n" if $e;
+        }
+    }
+    if ($ok) {
+        $s->{restarts} = ($s->{restarts} // 0) + 1;
+        $s->{last_restart} = time;
+        delete @$s{qw(down_since tries next_try last_error)};
+        print "net-vpn watch: $m->{name}: up again — traffic leaves via ", egress(), "\n";
+    } else {
+        $s->{tries} = ($s->{tries} // 0) + 1;
+        if (!defined $err && grep { NetMgr::Vpn::auth_refused($_) } split /\n/, $out) {
+            # Trying again would only count against the account.
+            $s->{gave_up} = 1;
+            $err = "the VPN server refused the login '$user' ($from)";
+            print "net-vpn watch: $m->{name}: $err; not trying again (net-vpn start $m->{name}, or stop)\n";
+        } else {
+            ($err //= (grep { /\S/ } split /\n/, $out)[0] // 'did not come up') =~ s/\A\s+//;
+            $s->{next_try} = time + NetMgr::Vpn::watch_backoff($s->{tries});
+            print "net-vpn watch: $m->{name}: try $s->{tries} failed ($err); next in ",
+                  $s->{next_try} - time, " s\n";
+        }
+        $s->{last_error} = $err;
+    }
+    write_mode($s);
+    return 0;
 }
 
 # ---------------------------------------------------------------- status / list / locations / remove
@@ -977,8 +1376,9 @@ sub print_table {
     for (@all) { $w = length $_->{name} if length $_->{name} > $w }
     printf "%-*s  %-7s  %-8s  %s\n", $w, 'NAME', 'STATE', 'BACKEND', 'SERVER';
     for my $m (@all) {
-        printf "%-*s  %-7s  %-8s  %s%s\n", $w, $m->{name}, ($m->{_up} ? 'UP' : '-'),
-            $m->{backend} // '?', label_of($m), ($m->{block_ipv6} ? ', IPv6 blocked' : '');
+        printf "%-*s  %-7s  %-8s  %s%s%s\n", $w, $m->{name}, ($m->{_up} ? 'UP' : '-'),
+            $m->{backend} // '?', label_of($m), ($m->{block_ipv6} ? ', IPv6 blocked' : ''),
+            ($m->{kill_switch} ? ', kill switch' : '');
     }
 }
 
@@ -1010,7 +1410,29 @@ sub cmd_status {
         print "\n";
     }
     my @up = grep { $_->{_up} } @all;
-    print "VPN mode: ", (@up ? "ON (" . join(', ', map { $_->{name} } @up) . ")" : 'off'), "\n";
+    my $s = read_mode();
+    my $tun = tunnel_up();
+    if ($s) {
+        my $since = defined $s->{down_since} ? int(time - $s->{down_since}) : undef;
+        print "VPN mode: ON ($s->{name})",
+            ($s->{gave_up} ? " — tunnel DOWN: $s->{last_error}; the watchdog stopped trying"
+                           . " (net-vpn start $s->{name} to try again, or stop)"
+           : defined $since ? " — tunnel down for $since s, the watchdog is bringing it back"
+                              . (defined $s->{next_try} && $s->{next_try} > time
+                                 ? " (next try in " . int($s->{next_try} - time) . " s)" : '')
+           : !$tun ? ' — tunnel down; the watchdog will bring it back' : ''), "\n";
+        my $wd = watchdog_running();
+        print "watchdog: ", ($wd ? 'on, every 20 s' : 'NOT running (net-vpn start ' . $s->{name} . ' turns it on)'),
+              (($s->{restarts} // 0) ? "; brought the tunnel back $s->{restarts} time"
+                  . ($s->{restarts} == 1 ? '' : 's') . ", last at " . localtime($s->{last_restart} // 0) : ''),
+              "\n";
+    } else {
+        print "VPN mode: ", (@up ? "ON (" . join(', ', map { $_->{name} } @up) . ") — no watchdog"
+                                   . " (started outside net-vpn start)" : 'off'), "\n";
+    }
+    # Reading the ruleset needs root; others go by the config.
+    my $ks = $> == 0 ? killswitch_active() : $s && (load_meta($s->{name}) // {})->{kill_switch};
+    print "kill switch: on — traffic leaves only through the tunnel or to the LAN\n" if $ks;
     print "traffic leaves via: ", egress(), "\n";
     my @kept = map { (split ' ')[1] } grep { /\A-4 / }
                map { split /\n/, slurp(route_state($_->{name})) // '' } @up;
@@ -1040,10 +1462,15 @@ sub cmd_remove {
     my @args = @_;
     need_root('remove');
     my $m = get_config($args[0] // die_msg("remove needs a NAME", 2));
+    watchdog_off();
+    my $lock = take_lock();
+    my $mode = read_mode();
     stop_one($m) if is_active($m);
+    if ($mode && $mode->{name} eq $m->{name}) { release_mode() }
+    elsif ($mode)                             { watchdog_on() }
     nm_delete_profile($m->{name});
     unlink "$OVPN_CLIENT_DIR/net-vpn-$m->{name}.conf", "$ETC/$m->{name}.ca.pem",
-           meta_path($m->{name}), route_state($m->{name});
+           meta_path($m->{name}), route_state($m->{name}), servers_path($m->{name});
     # Its netrc entry goes with it (never ~/.netrc, which is the user's); the
     # old per-provider file with the last config still using it.
     my $machine = creds_machine($m->{name});
