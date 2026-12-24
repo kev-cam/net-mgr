@@ -144,6 +144,22 @@ with no args, used by
 .B STATUS
 Daemon state: started_at, listeners, client counts, schema version.
 .TP
+.B WHOAMI \fR[\fBhostname=\fIH\fR] [\fBmacs=\fIMAC,...\fR] [\fBips=\fIIP,...\fR]
+What this daemon knows about the caller, open to every connection: the
+daemon's identity and live role; the connection as seen here (peer
+address, listener, loopback and who holds the other end of a loopback
+socket, mesh-member match, HELLO identity); the AUTH state, including why
+the last AUTH failed and the signing key's fingerprint; what the
+connection may do, computed by the same predicates the handlers use
+.RB ( perms_b64 );
+and the records tied to the caller's address and to the optional hints,
+the client's own view
+.RB ( records_b64 ,
+with mismatches such as two machine records for one host). Lists travel
+as base64 JSON. Used by
+.BR net-whoami (1),
+whose page lists every field.
+.TP
 .B FORWARD slot=PORT target=IP:PORT
 Install a port forward from the daemon-host's loopback:PORT to the
 LAN target. Backend is iptables OUTPUT-chain DNAT (default when
@@ -253,4 +269,5 @@ Per-tool state caches (AP poll backoff, fingerprint results).
 .BR net-scan (1),
 .BR net-show (1),
 .BR net-watch (1),
+.BR net-whoami (1),
 .BR net-mgr (8)

@@ -33,6 +33,7 @@ use NetMgr::Auth     ();
 use NetMgr::Mesh     ();
 use NetMgr::Election ();
 use NetMgr::AutoDiscover ();
+use NetMgr::WhoAmI ();
 
 # Logical tables a SUBSCRIBE may target.
 # NOTE: this is a qw() list — '#' does NOT start a comment inside it, so any
@@ -1856,6 +1857,7 @@ sub _handle_line {
     elsif ($verb eq 'POLL')      { $self->_handle_poll($cli, $cmd) }
     elsif ($verb eq 'BYE')       { $self->_drop_client(fileno($cli->{sock}), 'bye') }
     elsif ($verb eq 'STATUS')    { $self->_handle_status($cli) }
+    elsif ($verb eq 'WHOAMI')    { $self->_handle_whoami($cli, $cmd) }
     elsif ($verb eq 'CLUSTER_ROLE') { $self->_handle_cluster_role($cli, $cmd) }
     elsif ($verb eq 'HEARTBEAT') { $self->_handle_heartbeat($cli, $cmd) }
     elsif ($verb eq 'FORWARD')   { $self->_handle_forward($cli, $cmd) }
@@ -1975,6 +1977,214 @@ sub _handle_status {
         quorum_ok          => $quorum_ok,
         cluster_mesh       => $mesh_summary,
     ));
+}
+
+# ---- WHOAMI -----------------------------------------------------------
+#
+#   WHOAMI [hostname=H] [macs=MAC,MAC] [ips=IP,IP]
+#
+# Open to every connection (no HELLO or AUTH needed). Tells the caller what
+# this daemon knows about it: who is answering, how the connection looks
+# from here (peer address, listener, loopback and who holds the other end,
+# mesh-member match, HELLO identity), its AUTH state (including why the last
+# AUTH failed and the signing key's fingerprint), what it may do here, and
+# the DB records tied to its address and to the optional hints (the
+# client's own view of its hostname, MACs and IPs).
+#
+# Reply: OK with flat kv plus two base64-JSON fields (the CHAT_LS/CHAT_KEYS
+# convention):
+#   perms_b64   [{name, allowed, why, covers}, ...]
+#   records_b64 {peer_ips, hints, ip_addresses, machines, leases,
+#                reservations, hint_macs, hostname_matches,
+#                orphan_interfaces, mesh_rows, mismatches, errors?}
+# Only the caller's own state and records tied to its own addresses, MACs
+# and claimed name are returned — the same rows any client can already
+# SUBSCRIBE to. No key material, allowlist contents or secrets.
+sub _handle_whoami {
+    my ($self, $cli, $cmd) = @_;
+    my $kv    = $cmd->{kv} || {};
+    my $hints = NetMgr::WhoAmI::normalize_hints(%$kv);
+    my $cs    = $self->{cluster} // {};
+    my $cr    = $self->{cluster_runtime} // {};
+    my $sock  = $cli->{sock};
+    my $peer_addr = (eval { $sock->peerhost }) // '';
+    my $peer_port = (eval { $sock->peerport }) // 0;
+    my $via_port  = (eval { $sock->sockport }) // 0;
+    (my $peer_v4 = $peer_addr) =~ s/\A::ffff://i;     # v4-mapped → the form the DB stores
+    my $is_lb = _peer_is_loopback($cli) ? 1 : 0;
+    require Sys::Hostname;
+    (my $host = (eval { Sys::Hostname::hostname() }) // '') =~ s/\..*//;
+
+    my %out = (
+        whoami            => 1,
+        daemon_host       => $host,
+        daemon_member     => $cs->{self_name} // '',
+        daemon_role       => $cr->{role} // $cs->{role} // '',
+        daemon_master     => $cr->{master_member} // '',
+        daemon_version    => $self->{version} // 'unknown',
+        daemon_started_at => $self->{started_at},
+        cluster_name      => $cs->{name} // '',
+        now               => time(),
+        peer_addr         => $peer_addr,
+        peer_port         => $peer_port,
+        via               => $cli->{via} // '',
+        transport         => 'tcp',
+        is_loopback       => $is_lb,
+        loopback_trust    => $is_lb ? 'full' : 'none',
+        hello_kind        => $cli->{kind}  // '',
+        hello_ident       => $cli->{ident} // '',
+        hop               => $cli->{hop}   // 0,
+        # This daemon's own (non-loopback) addresses, so the caller can tell
+        # whether the address it dialed is really this host or a forward.
+        daemon_addrs      => join(',', grep { defined } (eval { (local_addrs('v4'), local_addrs('v6')) })[0 .. 15]),
+        hint_hostname     => $hints->{hostname},
+        hint_macs         => join(',', @{ $hints->{macs} }),
+        hint_ips          => join(',', @{ $hints->{ips} }),
+    );
+
+    # Loopback = full trust, but a forward (ssh -L/-R, socat, a port proxy)
+    # makes a remote caller look local. Name whoever holds the other end.
+    if ($is_lb) {
+        my $p = eval { NetMgr::WhoAmI::loopback_peer_process(
+            peer_port => $peer_port, local_port => $via_port) };
+        if ($p) {
+            $out{peer_pid}     = $p->{pid}  if defined $p->{pid};
+            $out{peer_process} = NetMgr::WhoAmI::process_name($p);
+            $out{peer_user}    = $p->{user} if defined $p->{user};
+        }
+        $out{loopback_origin} = NetMgr::WhoAmI::classify_loopback_process($p);
+    }
+
+    # The peers row(s) behind _peer_is_known_mesh_member.
+    my ($mesh_rows, $mesh_err) = $self->_peer_mesh_rows($peer_addr);
+    if (@$mesh_rows) {
+        my $r = $mesh_rows->[0];
+        $out{mesh_member} = $r->{cluster_member};
+        $out{mesh_row}    = "$r->{host}:" . ($r->{port} // '?')
+                          . " last_seen=" . ($r->{last_seen} // '?')
+                          . " status=" . ($r->{last_status} // '?');
+    }
+    $out{mesh_error} = $mesh_err if defined $mesh_err;
+
+    my $a = $cli->{auth};
+    if ($a && $a->{verified}) {
+        $out{auth}             = 'verified';
+        $out{auth_key_id}      = $a->{key_id};
+        $out{auth_scope}       = $a->{scope} // 'full';
+        $out{auth_fingerprint} = $a->{fingerprint} if defined $a->{fingerprint};
+        $out{$_} = $a->{$_} ? 1 : 0 for qw(may_update may_debug may_internet may_repair);
+        $out{auth_chat_sessions} = scalar keys %{ $a->{chat_sessions} } if $a->{chat_sessions};
+    } elsif ($a) {
+        $out{auth}        = 'pending';
+        $out{auth_key_id} = $a->{key_id};
+    } elsif (my $f = $cli->{auth_failed}) {
+        $out{auth}                    = 'failed';
+        $out{auth_failed_key_id}      = $f->{key_id};
+        $out{auth_failed_reason}      = NetMgr::WhoAmI::auth_failure_summary($f);
+        $out{auth_failed_fingerprint} = $f->{fingerprint} if defined $f->{fingerprint};
+        $out{auth_failed_at}          = $f->{at};
+    } else {
+        $out{auth} = 'none';
+    }
+
+    my $perms = NetMgr::WhoAmI::permissions(
+        { %{ $self->_whoami_facts($cli) }, loopback_origin => $out{loopback_origin} });
+    $out{allowed}   = join(',', map { $_->{name} } grep {  $_->{allowed} } @$perms);
+    $out{denied}    = join(',', map { $_->{name} } grep { !$_->{allowed} } @$perms);
+    $out{perms_b64} = NetMgr::WhoAmI::encode_blob($perms);
+
+    # Records: the peer address (not for loopback — 127.0.0.1 says nothing
+    # about a machine), the hints, and for a local process this host's own
+    # NICs (they are the caller's). Those count like hints: an address only
+    # through a row carrying one of the MACs (bridge addresses such as
+    # docker0 172.17.0.1 repeat across hosts), virtual bridges left out.
+    my @peer_ips = $is_lb ? () : ($peer_v4);
+    my $self_nics = { macs => [], ips => [] };
+    if ($is_lb && ($out{loopback_origin} // '') eq 'local') {
+        my $run = sub {
+            open(my $fh, '-|', @_) or return '';
+            local $/; my $t = <$fh> // ''; close $fh; return $t;
+        };
+        $self_nics = eval {
+            NetMgr::WhoAmI::hints_from_local({ nics => NetMgr::WhoAmI::parse_ip_addr(
+                $run->(qw(ip -o addr show)), NetMgr::WhoAmI::parse_ip_link($run->(qw(ip -o link show)))) });
+        } || $self_nics;
+    }
+    my $rec;
+    if ($self->{db}) {
+        $rec = eval {
+            NetMgr::WhoAmI::collect_records(sub { $self->_whoami_select(@_) },
+                peer_ips => \@peer_ips, hints => $hints,
+                self_ips => $self_nics->{ips}, self_macs => $self_nics->{macs});
+        };
+        if (!$rec) {
+            my $e = $@ || 'unknown error'; chomp $e;
+            $out{db_error} = $e;
+            $rec = {};
+        } elsif ($rec->{errors}) {
+            $out{db_error} = join('; ', @{ $rec->{errors} });
+        }
+    } else {
+        $out{db_error} = 'no database';
+        $rec = {};
+    }
+    $rec->{mesh_rows}  = $mesh_rows;
+    $rec->{mismatches} = NetMgr::WhoAmI::mismatches($rec,
+        hints => $hints, peer_addr => $peer_v4, is_loopback => $is_lb,
+        daemon_member => $out{daemon_member});
+    $out{machines}       = join(',', map { $_->{id} } @{ $rec->{machines} || [] });
+    $out{mismatch_count} = scalar @{ $rec->{mismatches} };
+    $out{records_b64}    = NetMgr::WhoAmI::encode_blob($rec);
+    # Fields with no value are left out (man net-whoami); 0 flags stay.
+    delete $out{$_} for grep { defined $out{$_} && $out{$_} eq '' } keys %out;
+    $self->_send($cli, format_ok(%out));
+}
+
+# Inputs for NetMgr::WhoAmI::permissions. Every ok_* / *_refusal value is
+# the predicate the corresponding handler calls.
+sub _whoami_facts {
+    my ($self, $cli) = @_;
+    my $a = $cli->{auth} || {};
+    my $verified = $a->{verified} ? 1 : 0;
+    my $is_lb = _peer_is_loopback($cli) ? 1 : 0;
+    my ($who, $kind) = $self->_chat_identity($cli, {});
+    my ($as_who)     = $self->_chat_identity($cli, { as => 'whoami' });
+    my ($mrows)      = $self->_peer_mesh_rows((eval { $cli->{sock}->peerhost }) // '');
+    my $rcfg = $self->{config}{repair} || {};
+    my @prohibited = grep { _repair_is_true($rcfg->{"prohibit_$_"}) }
+        qw(wifi_cycle ethernet_cycle dhcp_cycle conn_up conn_down add_public_dns);
+    return {
+        loopback              => $is_lb,
+        verified              => $verified,
+        scope                 => $verified ? ($a->{scope} // 'full') : undef,
+        key_id                => $a->{key_id},
+        may_repair            => $a->{may_repair} ? 1 : 0,
+        ok_update             => $self->_cli_may_update($cli),
+        ok_internet           => $self->_cli_may_internet($cli),
+        ok_full               => $self->_auth_is_full($cli) ? 1 : 0,
+        ok_forward            => $self->_peer_may_mutate($cli) ? 1 : 0,
+        fwd_allow_match       => (!$is_lb && $self->_peer_may_forward($cli)) ? 1 : 0,
+        ok_publish            => $self->_cli_may_publish_self($cli),
+        mesh_member           => ($mrows && @$mrows) ? $mrows->[0]{cluster_member} : '',
+        # dhcp_reservation & co. only require _chat_identity to be defined.
+        ok_reserve            => defined $who ? 1 : 0,
+        reserve_unverified_ok => defined $as_who ? 1 : 0,
+        chat_who              => $who,
+        chat_kind             => $kind,
+        debug_refusal         => $self->_debug_refusal($cli),
+        debug_allowlist       => scalar(my @p = NetMgr::Auth::principals('/etc/net-mgr/allowed_debug')),
+        repair_refusal        => $self->_repair_refusal($cli),
+        repair_prohibit_all   => _repair_is_true($rcfg->{prohibit_all}) ? 1 : 0,
+        repair_prohibited     => \@prohibited,
+        diag_refusal          => $self->_diag_refusal($cli),
+    };
+}
+
+# One bounded, indexed SELECT for NetMgr::WhoAmI::collect_records.
+sub _whoami_select {
+    my ($self, %q) = @_;
+    my ($sql, @bind) = NetMgr::WhoAmI::select_sql(%q);
+    return $self->{db}->dbh->selectall_arrayref($sql, { Slice => {} }, @bind) || [];
 }
 
 # Re-evaluate who should be master. Called every main-loop iteration
@@ -2751,35 +2961,39 @@ sub _handle_auth_response {
     my ($ok, $err) = NetMgr::Auth::verify(
         $self->{auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
     my $scope = 'full';
+    # Each tier's refusal, kept so WHOAMI can say which lists turned the key
+    # down (the ERR below only carries the last tier's message).
+    my @tier_errs;
+    push @tier_errs, "allowed_signers+authorized_keys: " . ($err // '?') unless $ok;
     if (!$ok) {
         my ($cok, $cerr) = NetMgr::Auth::verify(
             $self->{chat_auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
         if ($cok) { $ok = 1; $scope = 'chat'; }
-        else      { $err = $cerr // $err; }
+        else      { $err = $cerr // $err; push @tier_errs, "allowed_chat: " . ($cerr // '?'); }
     }
     if (!$ok) {
         my ($uok, $uerr) = NetMgr::Auth::verify(
             $self->{update_auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
         if ($uok) { $ok = 1; $scope = 'update'; }
-        else      { $err = $uerr // $err; }
+        else      { $err = $uerr // $err; push @tier_errs, "allowed_updaters: " . ($uerr // '?'); }
     }
     if (!$ok) {
         my ($iok, $ierr) = NetMgr::Auth::verify(
             $self->{internet_auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
         if ($iok) { $ok = 1; $scope = 'internet'; }
-        else      { $err = $ierr // $err; }
+        else      { $err = $ierr // $err; push @tier_errs, "allowed_internet: " . ($ierr // '?'); }
     }
     if (!$ok) {
         my ($dok, $derr) = NetMgr::Auth::verify(
             $self->{debug_auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
         if ($dok) { $ok = 1; $scope = 'debug'; }
-        else      { $err = $derr // $err; }
+        else      { $err = $derr // $err; push @tier_errs, "allowed_debug: " . ($derr // '?'); }
     }
     if (!$ok) {
         my ($rok, $rerr) = NetMgr::Auth::verify(
             $self->{repair_auth_state}, $auth->{key_id}, $auth->{nonce}, $sig);
         if ($rok) { $ok = 1; $scope = 'repair'; }
-        else      { $err = $rerr // $err; }
+        else      { $err = $rerr // $err; push @tier_errs, "allowed_repairers: " . ($rerr // '?'); }
     }
     # Tier 6 — chat-key: keys persisted in chat_authorized_keys from prior
     # see-and-request approvals. The DB is the source of truth here (no static
@@ -2794,12 +3008,23 @@ sub _handle_auth_response {
         my ($ckok, $ckerr, $sessions)
             = $self->_chatkey_verify($auth->{key_id}, $auth->{nonce}, $sig);
         if ($ckok) { $ok = 1; $scope = 'chat-key'; $chat_sessions = $sessions }
-        else       { $err = $ckerr // $err; }
+        else       { $err = $ckerr // $err; push @tier_errs, "chat_authorized_keys: " . ($ckerr // '?'); }
     }
     # Always invalidate the nonce — one-shot regardless of outcome.
     delete $auth->{nonce};
+    # The signature blob carries the signer's public key, so its fingerprint
+    # is known whether or not a list accepted it (WHOAMI reports it; the key
+    # itself is never stored or echoed).
+    my $fp = eval { NetMgr::WhoAmI::sshsig_fingerprint($sig) };
     if (!$ok) {
         $cli->{auth} = undef;
+        $cli->{auth_failed} = {
+            key_id      => $auth->{key_id},
+            reason      => $err,
+            tiers       => \@tier_errs,
+            fingerprint => $fp,
+            at          => time(),
+        };
         $self->_log("auth FAIL $cli->{peer} key-id=$auth->{key_id}: $err");
         return $self->_send($cli, format_err("AUTH failed: $err"));
     }
@@ -2809,7 +3034,9 @@ sub _handle_auth_response {
     my $may_internet = $self->_is_allowed_internet($auth->{key_id});
     my $may_debug    = $self->_is_allowed_debug($auth->{key_id});
     my $may_repair   = $self->_is_allowed_repairer($auth->{key_id});
+    delete $cli->{auth_failed};
     $cli->{auth} = { key_id => $auth->{key_id}, verified => 1, scope => $scope,
+                     (defined $fp ? (fingerprint => $fp) : ()),
                      may_update => $may_update, may_internet => $may_internet,
                      may_debug => $may_debug, may_repair => $may_repair,
                      ($chat_sessions ? (chat_sessions => $chat_sessions) : ()) };
@@ -2933,13 +3160,25 @@ sub _peer_is_known_mesh_member {
     my $sock = $cli->{sock} or return 0;
     my $h = eval { $sock->peerhost } // '';
     return 0 unless length $h;
-    my $db = $self->{db} or return 0;
-    my $r = eval {
-        $db->dbh->selectrow_arrayref(
-            "SELECT 1 FROM peers WHERE host = ? AND cluster_member IS NOT NULL LIMIT 1",
-            undef, $h);
+    my ($rows) = $self->_peer_mesh_rows($h);
+    return ($rows && @$rows) ? 1 : 0;
+}
+
+# The peers rows that make _peer_is_known_mesh_member true for address $h,
+# newest first. Returns (\@rows, $error). WHOAMI shows them to the caller.
+sub _peer_mesh_rows {
+    my ($self, $h) = @_;
+    return ([], undef) unless defined $h && length $h;
+    my $db = $self->{db} or return ([], 'no database');
+    my $rows = eval {
+        $db->dbh->selectall_arrayref(
+            "SELECT host, port, cluster_member, last_seen, last_status FROM peers"
+          . " WHERE host = ? AND cluster_member IS NOT NULL"
+          . " ORDER BY last_seen DESC LIMIT 5",
+            { Slice => {} }, $h);
     };
-    return $r ? 1 : 0;
+    if ($@) { my $e = $@; chomp $e; return ([], $e) }
+    return ($rows || [], undef);
 }
 
 # Loopback always allowed; otherwise the peer's IPv4 must fall in one
@@ -2959,6 +3198,78 @@ sub _peer_may_forward {
         return 1 if ($peer & $c->[1]) == $c->[0];
     }
     return 0;
+}
+
+# ---- capability predicates ------------------------------------------
+# One predicate per privilege tier. The handlers call these and so does
+# WHOAMI, so what WHOAMI tells a caller cannot drift from what the handlers
+# enforce. Each returns a plain scalar (never a list: they sit in `unless`).
+
+# may_update tier: self_update deploy deploy_dnsmasq reset_ble dnsmasq_switch
+# dhcp_cycle push_aps address_forget purge_stale mesh_tunnel write_config.
+sub _cli_may_update {
+    my ($self, $cli) = @_;
+    return (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) ? 1 : 0;
+}
+
+# may_internet tier: he_net he_update he_diag relay.
+sub _cli_may_internet {
+    my ($self, $cli) = @_;
+    return (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_internet})) ? 1 : 0;
+}
+
+# POLL / selfcheck gate. undef = allowed; 'disabled' = [debug] enabled=off;
+# 'unauthorized' = /etc/net-mgr/allowed_debug exists and the caller is
+# neither loopback nor a may_debug key (no allowlist file = POLL is open).
+sub _debug_refusal {
+    my ($self, $cli) = @_;
+    my $en = lc($self->{config}{debug}{enabled} // 'on');
+    return 'disabled' if $en =~ /^(off|no|0|false|disabled)$/;
+    if (NetMgr::Auth::principals('/etc/net-mgr/allowed_debug')) {
+        return 'unauthorized'
+            unless _peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_debug});
+    }
+    return undef;
+}
+
+# REPAIR caller admission. undef = admitted; else the refusal text (the
+# per-action prohibit_* and prohibit_all checks stay in _handle_repair).
+sub _repair_refusal {
+    my ($self, $cli) = @_;
+    return undef if _peer_is_loopback($cli);
+    my $rcfg = $self->{config}{repair} || {};
+    return "remote callers refused by [repair] prohibit_remote"
+        if _repair_is_true($rcfg->{prohibit_remote});
+    return "unauthenticated remote callers refused by [repair] prohibit_unauth"
+        if _repair_is_true($rcfg->{prohibit_unauth})
+        && !($cli->{auth} && $cli->{auth}{verified});
+    return undef;
+}
+
+# TRACEROUTE admission. undef = admitted; else the refusal text.
+sub _diag_refusal {
+    my ($self, $cli) = @_;
+    my $dcfg = $self->{config}{diag} || {};
+    my $is_lb = _peer_is_loopback($cli);
+    return "remote callers refused by [diag] prohibit_remote"
+        if !$is_lb && _repair_is_true($dcfg->{prohibit_remote});
+    return "unauthenticated remote callers refused by [diag] prohibit_unauth"
+        if !$is_lb && _repair_is_true($dcfg->{prohibit_unauth})
+        && !($cli->{auth} && $cli->{auth}{verified});
+    return "all diagnostics prohibited by [diag] prohibit_all"
+        if _repair_is_true($dcfg->{prohibit_all});
+    return "prohibited by [diag] prohibit_traceroute"
+        if _repair_is_true($dcfg->{prohibit_traceroute});
+    return undef;
+}
+
+# OBSERVE kind=publish_self: loopback, any verified key, or a source address
+# recorded in the peers table as a mesh member.
+sub _cli_may_publish_self {
+    my ($self, $cli) = @_;
+    return 1 if _peer_is_loopback($cli);
+    return 1 if $cli->{auth} && $cli->{auth}{verified};
+    return $self->_peer_is_known_mesh_member($cli) ? 1 : 0;
 }
 
 sub _parse_cidrs {
@@ -3756,7 +4067,7 @@ sub _obs_self_update {
     die "self_update: not authorized\n" unless defined $who;
     # A remote caller must be on /etc/net-mgr/allowed_updaters; loopback/local
     # root is implicitly trusted (it can already run the script directly).
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "self_update: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -3805,7 +4116,7 @@ sub _obs_deploy {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "deploy: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "deploy: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -3847,7 +4158,7 @@ sub _obs_deploy_dnsmasq {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "deploy_dnsmasq: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "deploy_dnsmasq: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -3907,7 +4218,7 @@ sub _obs_reset_ble {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "reset_ble: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "reset_ble: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -3946,7 +4257,7 @@ sub _obs_dnsmasq_switch {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "dnsmasq_switch: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "dnsmasq_switch: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -4004,7 +4315,7 @@ sub _obs_dhcp_cycle {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "dhcp_cycle: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "dhcp_cycle: '$who' is not an allowed updater "
           . "(add the key to /etc/net-mgr/allowed_updaters)\n";
     }
@@ -4428,15 +4739,14 @@ sub _handle_poll {
     # off to refuse all POLL. When /etc/net-mgr/allowed_debug exists, restrict POLL
     # to loopback or keys flagged may_debug; with no allowlist POLL stays open
     # (read-only probes, same trust boundary as TRIGGER — back-compat).
-    my $en = lc($self->{config}{debug}{enabled} // 'on');
-    if ($en =~ /^(off|no|0|false|disabled)$/) {
+    # The gate itself is _debug_refusal, shared with selfcheck and WHOAMI.
+    my $refusal = $self->_debug_refusal($cli);
+    if (defined $refusal && $refusal eq 'disabled') {
         return $self->_send($cli, format_err("POLL disabled ([debug] enabled=off)"));
     }
-    if (NetMgr::Auth::principals('/etc/net-mgr/allowed_debug')) {
-        unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_debug})) {
-            return $self->_send($cli,
-                format_err("POLL: not authorized (add the key to /etc/net-mgr/allowed_debug)"));
-        }
+    if (defined $refusal) {
+        return $self->_send($cli,
+            format_err("POLL: not authorized (add the key to /etc/net-mgr/allowed_debug)"));
     }
     my $name = $cmd->{name} // '';
     my $method = $POLL_METHODS{$name};
@@ -5969,7 +6279,7 @@ sub _obs_push_aps {
     my ($self, $cli, $kv) = @_;
     my ($who) = $self->_chat_identity($cli, $kv);
     die "push_aps: not authorized\n" unless defined $who;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "push_aps: '$who' is not an allowed updater\n";
     }
     my $is_master = (($self->{cluster_runtime}{role} // $self->{cluster}{role} // '') eq 'master');
@@ -6147,7 +6457,7 @@ sub _obs_he_net {
     my ($self, $cli, $kv) = @_;
     # Gated on the dedicated allowed_internet capability (or loopback/local
     # root). Full scope is not required — this is a narrow, per-capability grant.
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_internet})) {
+    unless ($self->_cli_may_internet($cli)) {
         die "he_net: not authorized (add the key to /etc/net-mgr/allowed_internet)\n";
     }
     my $name = $kv->{name} // 'he_net';
@@ -6183,7 +6493,7 @@ sub _obs_he_net {
 # every configured he6in4; with name=NAME refreshes just that one.
 sub _obs_he_update {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_internet})) {
+    unless ($self->_cli_may_internet($cli)) {
         die "he_update: not authorized (add the key to /etc/net-mgr/allowed_internet)\n";
     }
     # Master-routed form: target=<owner_node> means "I am that owner, you have
@@ -6231,7 +6541,7 @@ sub _obs_he_update {
 # as he_net/he_update, and it's a manual one-shot.
 sub _obs_he_diag {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_internet})) {
+    unless ($self->_cli_may_internet($cli)) {
         die "he_diag: not authorized (add the key to /etc/net-mgr/allowed_internet)\n";
     }
     my $name = $kv->{name} // 'he_net';
@@ -6339,14 +6649,11 @@ sub _obs_selfcheck {
     # allowlist only RESTRICTS when it exists (absent file = open). Matching it
     # matters — a stricter gate here would refuse exactly when you need this
     # most, on a node you cannot get a shell on to add the key.
-    my $en = lc($self->{config}{debug}{enabled} // 'on');
+    my $refusal = $self->_debug_refusal($cli);
     die "selfcheck disabled ([debug] enabled=off)\n"
-        if $en =~ /^(off|no|0|false|disabled)$/;
-    if (NetMgr::Auth::principals('/etc/net-mgr/allowed_debug')) {
-        unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_debug})) {
-            die "selfcheck: not authorized (add the key to /etc/net-mgr/allowed_debug)\n";
-        }
-    }
+        if defined $refusal && $refusal eq 'disabled';
+    die "selfcheck: not authorized (add the key to /etc/net-mgr/allowed_debug)\n"
+        if defined $refusal;
     require Digest::MD5;
     require MIME::Base64;
 
@@ -6516,7 +6823,7 @@ sub _obs_selfcheck {
 # config write rather than with the read-only probes.
 sub _obs_address_forget {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "address_forget: not authorized (add the key to /etc/net-mgr/allowed_updaters)\n";
     }
     my $mac  = $kv->{mac}  or die "address_forget: mac= required\n";
@@ -6538,7 +6845,7 @@ sub _obs_address_forget {
 
 sub _obs_purge_stale {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "purge_stale: not authorized (add the key to /etc/net-mgr/allowed_updaters)\n";
     }
     my $db = $self->{db} or die "purge_stale: no DB\n";
@@ -6613,9 +6920,7 @@ sub _obs_publish_self {
     # mesh participation itself: a peer in the peers table has already been
     # seen via HELLO/STATUS — the publish carries the publisher's name as the
     # source tag so reviewers can still see who claimed what.
-    unless (_peer_is_loopback($cli)
-         || ($cli->{auth} && $cli->{auth}{verified})
-         || $self->_peer_is_known_mesh_member($cli)) {
+    unless ($self->_cli_may_publish_self($cli)) {
         die "publish_self: not authorized (verified peer or known mesh member required)\n";
     }
     my $b64 = $kv->{inv_b64};
@@ -6640,7 +6945,7 @@ sub _obs_publish_self {
 
 sub _obs_mesh_tunnel {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "mesh_tunnel: not authorized (add the key to /etc/net-mgr/allowed_updaters)\n";
     }
     my $action = $kv->{action} // 'set';
@@ -6709,7 +7014,7 @@ sub _obs_mesh_tunnel {
 # the local file to confirm the bytes landed verbatim.
 sub _obs_write_config {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_update})) {
+    unless ($self->_cli_may_update($cli)) {
         die "write_config: not authorized (add the key to /etc/net-mgr/allowed_updaters)\n";
     }
     my $path = $kv->{path} // '';
@@ -6821,7 +7126,7 @@ sub _validate_write_config_path {
 # lets an operator stand up the relay on a gateway/node over the mesh, no ssh.
 sub _obs_relay {
     my ($self, $cli, $kv) = @_;
-    unless (_peer_is_loopback($cli) || ($cli->{auth} && $cli->{auth}{may_internet})) {
+    unless ($self->_cli_may_internet($cli)) {
         die "relay: not authorized (add the key to /etc/net-mgr/allowed_internet)\n";
     }
     my $name = $kv->{name} // 'he_net_relay';
@@ -8686,16 +8991,9 @@ sub _bitchat_relay_v6_dial {
 sub _handle_repair {
     my ($self, $cli, $cmd) = @_;
     my $rcfg = ($self->{config}{repair} ||= {});
-    my $is_lb = _peer_is_loopback($cli);
-    if (!$is_lb && _repair_is_true($rcfg->{prohibit_remote})) {
-        return $self->_send($cli, format_err(
-            "REPAIR: remote callers refused by [repair] prohibit_remote"));
-    }
-    if (!$is_lb && _repair_is_true($rcfg->{prohibit_unauth})
-                && !($cli->{auth} && $cli->{auth}{verified})) {
-        return $self->_send($cli, format_err(
-            "REPAIR: unauthenticated remote callers refused by"
-          . " [repair] prohibit_unauth"));
+    # Caller admission (prohibit_remote / prohibit_unauth) is shared with WHOAMI.
+    if (defined(my $why = $self->_repair_refusal($cli))) {
+        return $self->_send($cli, format_err("REPAIR: $why"));
     }
 
     my $kv = $cmd->{kv} || {};
@@ -9189,25 +9487,9 @@ sub _repair_add_public_dns {
 # with '-' for missing rtt / unreachable hops.
 sub _handle_traceroute {
     my ($self, $cli, $cmd) = @_;
-    my $dcfg = ($self->{config}{diag} ||= {});
-    my $is_lb = _peer_is_loopback($cli);
-    if (!$is_lb && _repair_is_true($dcfg->{prohibit_remote})) {
-        return $self->_send($cli, format_err(
-            "TRACEROUTE: remote callers refused by [diag] prohibit_remote"));
-    }
-    if (!$is_lb && _repair_is_true($dcfg->{prohibit_unauth})
-                && !($cli->{auth} && $cli->{auth}{verified})) {
-        return $self->_send($cli, format_err(
-            "TRACEROUTE: unauthenticated remote callers refused by"
-          . " [diag] prohibit_unauth"));
-    }
-    if (_repair_is_true($dcfg->{prohibit_all})) {
-        return $self->_send($cli, format_err(
-            "TRACEROUTE: all diagnostics prohibited by [diag] prohibit_all"));
-    }
-    if (_repair_is_true($dcfg->{prohibit_traceroute})) {
-        return $self->_send($cli, format_err(
-            "TRACEROUTE: prohibited by [diag] prohibit_traceroute"));
+    # Admission is _diag_refusal, shared with WHOAMI.
+    if (defined(my $why = $self->_diag_refusal($cli))) {
+        return $self->_send($cli, format_err("TRACEROUTE: $why"));
     }
 
     my $kv = $cmd->{kv} || {};

@@ -1,0 +1,375 @@
+.TH NET-WHOAMI 1 "2026-12-23" "net-mgr" "User Commands"
+.SH NAME
+net-whoami \- show what net-mgr daemons know about you
+.SH SYNOPSIS
+.B net-whoami
+.RB [ \-\-listen
+.IR HOST [: PORT ]
+|
+.B \-\-server
+.IR NAME ]
+.RB [ \-\-auth ]
+.RB [ \-\-key\-file
+.IR FILE ]
+.RB [ \-\-key\-id
+.IR ID ]
+.RB [ \-\-json ]
+.br
+.B net-whoami \-\-all\-daemons
+.RB [ \-\-auth " [" \-\-auth\-mesh ]]
+.RB [ \-\-skip
+.IR ADDR [, ADDR ]...]
+.RB [ \-\-dry\-run ]
+.RI [ options ]
+.SH DESCRIPTION
+.B net-whoami
+asks a net-mgr daemon the
+.B WHOAMI
+verb and prints what that daemon knows about this host and this
+connection. Different daemons can hold different data about the same
+host, and the same connection can get different trust depending on the
+path it takes; this tool shows both.
+.PP
+It prints these sections:
+.TP
+.B This host
+The local view: hostname, each NIC's MAC and addresses (from
+.BR "ip \-o addr" ,
+else
+.BR ifconfig ,
+else Windows
+.BR "ipconfig /all" ),
+and the SSH key
+.B \-\-auth
+would sign with, with its fingerprint
+.RB ( "ssh-keygen \-lf" ).
+These are sent to the daemon as hints.
+.TP
+.B Daemon at \fIHOST:PORT\fR
+Who answered: cluster member name, live role (master, follower), the
+master it follows, and version.
+.TP
+.B How it sees you
+Your address and port as the daemon sees them, the listener the
+connection arrived on, and whether it counts as loopback.
+A loopback peer gets full trust (every privileged verb), so for a
+loopback connection the daemon also names the process holding the other
+end of the socket (from
+.IR /proc/net/tcp ;
+the process name needs the daemon to run as root).
+.BR sshd ,
+.BR ssh ,
+.BR socat ,
+a port proxy and similar relays mean the connection was forwarded: the
+real caller is elsewhere and still gets loopback trust.
+It also shows whether your address is recorded in the daemon's
+.B peers
+table as a mesh member (which lets
+.B publish_self
+through without a key), and the HELLO identity of the connection.
+.TP
+.B Authentication
+Not authenticated, verified (key id, scope, key fingerprint and the
+.BR may_update ", " may_debug ", " may_internet ", " may_repair
+flags), or failed. For a failed
+.B AUTH
+the daemon keeps why: which allowlists refused the key, and the
+fingerprint of the key that signed. Only fingerprints are ever shown,
+never key material.
+.TP
+.B What this connection may do
+One line per privilege, yes or no, with the reason:
+.B session
+(HELLO, AUTH, STATUS, WHOAMI, SUBSCRIBE of the open tables),
+.B observe
+(plain sightings),
+.B open_writes
+(writes no handler checks, open to every connection: OBSERVE
+ap_self, isp_link, isp_link_delete, lost_device_delete, forward,
+ap_exclude, regen_dnsmasq, regen_hosts; GONE, TRIGGER, HEARTBEAT,
+FORWARD_TO, BITCHAT_PACKET_RELAY from a remote origin),
+.B update
+(self_update, deploy, purge_stale, address_forget, write_config, \&...),
+.B identity_only
+(DHCP reservations and ranges, SMS alarm contacts and services: only an
+identity is checked, and a remote caller supplies one with an unverified
+.BR as=NAME ),
+.B full
+(ISP secrets, peer capabilities, auth-only tables),
+.B forward
+(FORWARD, NAT_MASQUERADE, SET_GATEWAY),
+.B debug
+(POLL, selfcheck),
+.B internet
+(he_net, he_update, he_diag, relay),
+.BR repair ,
+.BR traceroute ,
+.BR publish_self ,
+.B control
+(loopback-only verbs) and
+.BR chat .
+The daemon computes each answer with the same predicate the verb's
+handler uses. Every verb and every OBSERVE kind the daemon accepts is
+named in the
+.B covers
+field of at least one of these (in
+.BR perms_b64 ;
+the test suite checks this against the daemon's dispatch).
+.TP
+.B What it holds for you
+The daemon's records for your address, MACs and claimed hostname:
+address rows (MAC, source, when last observed), the machine records
+those belong to (primary name, hostnames with their sources, friendly
+name, aliases, interfaces with kind and their addresses), DHCP leases and
+reservations. Machines are limited to ones tied to your own addresses,
+MACs or hostname. An address ties a machine to you only when it is the
+address the daemon sees you from, or the row carries one of your MACs:
+addresses such as docker0's 172.17.0.1, virbr0's 192.168.122.1 or a
+VirtualBox NAT 10.0.2.15 are the same on many hosts, so another MAC at
+one of them is listed as
+.I another MAC, not followed
+and is not counted as yours. Names are matched without regard to case.
+The hints leave out virtual bridges (docker, br-, virbr, lxcbr, lxdbr,
+vboxnet, vmnet, veth, ...).
+.TP
+.B Warnings
+Plain statements when something looks wrong, for example:
+.RS
+.IP \(bu 2
+the daemon sees you as 127.0.0.1 over TCP from sshd: you are coming
+through a forward or tunnel and get loopback trust;
+.IP \(bu 2
+you dialed an address, but the daemon accepted the connection on
+another (its
+.B via
+field): a forward, NAT or proxy delivers that port;
+.IP \(bu 2
+the daemon sees you as an address that is none of this host's (NAT);
+.IP \(bu 2
+your address is recorded as a mesh member, or as the daemon itself;
+.IP \(bu 2
+your key is not accepted here, and why; or the
+.B \-\-auth
+sign-in did not finish on this side (no key, the signing failed or timed
+out) while the daemon shows AUTH pending;
+.IP \(bu 2
+your MACs belong to two machine records; you say
+.I lenny
+but the daemon has your address as
+.IR lenny-air ;
+a MAC is unknown or has no machine record;
+.IP \(bu 2
+DHCP reservations/ranges and SMS contacts only check for an identity
+(an unverified
+.B as=NAME
+passes).
+.RE
+.SS Older daemons
+A daemon built before
+.B WHOAMI
+answers
+.BR "ERR parse: unknown verb 'WHOAMI'" .
+.B net-whoami
+then says so and reconstructs what it can on the client side: the
+daemon's identity from
+.BR STATUS ,
+your socket's local address, and the records for your hinted addresses,
+MACs and hostname from table snapshots
+.RB ( SUBSCRIBE " ... " mode=snapshot ).
+Everything in such a section is labelled as a reconstruction. How the
+daemon sees your connection, and what it lets you do, cannot be
+reconstructed.
+.SS All daemons
+.B \-\-all\-daemons
+asks the discovered (or given) daemon and the local one at
+127.0.0.1:7531, then every mesh member their
+.B STATUS
+reports as up, at the member's most recently seen address in the first
+asked daemon's
+.B peers
+table that has one (a daemon's rows about itself are not used). A member
+that already answered, at any address, is not asked again.
+.PP
+Mesh members found this way get no hints, and no
+.B AUTH
+even with
+.BR \-\-auth :
+the
+.B peers
+table is written from whatever answers on the LAN, and an AUTH signature
+is not tied to the daemon it was made for, so a rogue listed there could
+relay it to a real daemon and sign in as you. Only the first daemon (the
+given, the discovered and the local one) gets hints and AUTH;
+.B \-\-auth\-mesh
+adds members whose address is a
+.B [servers]
+entry in the config.
+.PP
+It then prints a side-by-side table and the differences: one daemon
+answering at several endpoints, with the ones that reach it through a
+forward named (an endpoint is a forward when the address the socket
+reached is not the listener the daemon says accepted it); daemons that
+see you from different addresses, hold different machine records for you
+(compared among daemons asked the same way: with hints, or without), or
+treat your key differently (among daemons it was offered to).
+.SH OPTIONS
+.TP
+\fB\-\-listen\fR \fIHOST\fR[:\fIPORT\fR]
+Ask this daemon. Without
+.BR \-\-listen " or " \-\-server ,
+the daemon is found the way other net-mgr tools find it
+.RB ( $NET_MGR_LISTEN ,
+the
+.B [servers]
+default, loopback, the last daemon used, other
+.B [servers]
+entries), but without the LAN /24 probe unless
+.B \-\-lan\-probe
+is given.
+.TP
+\fB\-\-server\fR \fINAME\fR
+Ask the daemon named in
+.B [servers]
+of the net-mgr config.
+.TP
+.B \-\-auth
+Sign in with the SSH key before asking, to see what an authenticated
+session may do (and, if the key is refused, why). Only the first daemon
+(and, with
+.BR \-\-all\-daemons ,
+the local one) is signed in to; see
+.BR "All daemons" .
+.TP
+.B \-\-auth\-mesh
+With
+.B \-\-auth \-\-all\-daemons:
+also sign in to mesh members whose address (host and port, names
+resolved) is a
+.B [servers]
+entry in the net-mgr config. Other members are never signed in to.
+.TP
+\fB\-\-key\-file\fR \fIFILE\fR, \fB\-\-key\-id\fR \fIID\fR
+The key to sign with (default the first of
+.IR ~/.ssh/id_ed25519 ", " id_rsa ", " id_ecdsa )
+and the identity to sign as (default
+.IR $USER@$(hostname) ).
+.TP
+.BR \-\-all\-daemons ", " \-\-all
+Ask the local, the discovered and every live mesh member daemon.
+.TP
+\fB\-\-skip\fR \fIADDR\fR[,\fIADDR\fR]
+Never contact these addresses,
+.IR host:port
+endpoints or names. A name also matches every address it resolves to
+and a mesh member or
+.B [servers]
+entry of that name (short names compare too: nas3 is nas3.grfx.com), so
+.B \-\-skip mediapc
+leaves mediapc alone at each of its addresses. Applies to discovery too:
+a skipped candidate is never dialed; and the LAN /24 probe, which
+connects to every address there, is not run with
+.BR \-\-skip .
+Repeatable.
+.TP
+.BR \-\-dry\-run ", " \-n
+With
+.BR \-\-all\-daemons :
+ask only the first daemons, then list the mesh members that would be
+asked.
+.TP
+\fB\-\-timeout\fR \fISECS\fR
+Per-connection I/O timeout (default 10). Mesh members get 3 seconds to
+accept the connection.
+.TP
+\fB\-\-hostname\fR \fINAME\fR
+Claim this hostname in the hints instead of the output of
+.BR hostname .
+.TP
+.B \-\-no\-hints
+Send no hints; the daemon then reports only what it ties to the address
+it sees. (Mesh members found through another daemon never get them.)
+.TP
+.B \-\-no\-local
+Do not print the
+.B This host
+section.
+.TP
+.BR \-\-json ", " \-j
+Print everything as JSON: the local view, each daemon's view (STATUS,
+the WHOAMI fields, permissions, records, warnings) and, with
+.BR \-\-all\-daemons ,
+the comparison.
+.SH PROTOCOL
+.B WHOAMI
+.RB [ hostname=\fIH\fR ]
+.RB [ macs=\fIMAC\fR,\fIMAC\fR ]
+.RB [ ips=\fIIP\fR,\fIIP\fR ]
+.PP
+Open to every connection, before or after HELLO and AUTH. The reply is
+one
+.B OK
+line of key=value fields:
+.BR whoami=1 ,
+.BR daemon_host ", " daemon_member ", " daemon_role ", " daemon_master ,
+.BR daemon_version ", " daemon_started_at ", " daemon_addrs ,
+.BR cluster_name ", " now ;
+.BR peer_addr ", " peer_port ", " via ,
+.BR transport ", " is_loopback ", " loopback_trust ,
+.BR loopback_origin " (" forward | local | unknown ),
+.BR peer_process ", " peer_pid ", " peer_user ,
+.BR mesh_member ", " mesh_row ,
+.BR hello_kind ", " hello_ident ", " hop ;
+.B auth
+.RB ( none | pending | verified | failed ),
+.BR auth_key_id ", " auth_scope ", " auth_fingerprint ,
+.BR may_update ", " may_debug ", " may_internet ", " may_repair ,
+.BR auth_failed_key_id ", " auth_failed_reason ,
+.BR auth_failed_fingerprint ", " auth_failed_at ;
+.BR allowed ", " denied
+(comma lists of privilege names);
+.BR machines " (ids), " mismatch_count ,
+.BR db_error ;
+.BR hint_hostname ", " hint_macs ", " hint_ips
+(the hints as accepted); and two base64 JSON fields:
+.B perms_b64
+.RI ( "[{name, allowed, why, covers}, ...]" ;
+.I covers
+reads
+.RI \(lq "OBSERVE kind=a,b; VERB VERB(note)" \(rq)
+and
+.B records_b64
+.RI ( "{ip_addresses, machines, leases, reservations, hint_macs,"
+.IR " hostname_matches, orphan_interfaces, mesh_rows, mismatches}" ;
+text in UTF-8).
+Fields with no value are left out (for example
+.BR hello_kind " and " hello_ident
+before HELLO, or
+.B machines
+when none is tied to you); flags and counts that are 0
+.RB ( is_loopback ", " hop ", " may_* ", " mismatch_count )
+are always sent.
+.SH EXAMPLES
+.PP
+What does the master think of me, signed in?
+.RS 4
+.nf
+.B net-whoami --listen nas3 --auth
+.fi
+.RE
+.PP
+Compare every live daemon's view, but never touch one host (by name:
+each of its addresses, and the mesh member of that name):
+.RS 4
+.nf
+.B net-whoami --all-daemons --skip mediapc
+.fi
+.RE
+.SH EXIT STATUS
+0 when at least one daemon answered, 1 when none did, 2 on a usage
+error.
+.SH SEE ALSO
+.BR net-mgr (7),
+.BR net-cluster (1),
+.BR net-diag (1),
+.BR net-lookup (1),
+.BR net-mgr (8)

@@ -519,6 +519,49 @@ sub status {
     return $cmd->{kv} || {};
 }
 
+# WHOAMI — what the daemon knows about this connection. %hints is the
+# caller's own view (hostname => H, macs => [..] or 'a,b', ips => [..]).
+# Returns a hashref:
+#   { supported => 1, kv => {flat OK fields}, perms => [...], records => {...} }
+#   { supported => 0, error => '<daemon ERR text>' }  when the daemon predates
+#                                                    WHOAMI (unknown verb)
+# Croaks on no reply, any other ERR, or an OK without whoami=1 (out of sync).
+sub whoami {
+    my ($self, %h) = @_;
+    my %kv;
+    $kv{hostname} = $h{hostname} if defined $h{hostname} && length $h{hostname};
+    for my $k (qw(macs ips)) {
+        my $v = $h{$k};
+        $v = join(',', @$v) if ref $v eq 'ARRAY';
+        $kv{$k} = $v if defined $v && length $v;
+    }
+    my $line = 'WHOAMI';
+    $line .= ' ' . format_kv(%kv) if %kv;
+    my $r = $self->send_recv($line);
+    croak "WHOAMI: no reply from daemon" unless defined $r;
+    my $cmd = eval { parse_line($r) } or croak "WHOAMI: bad reply '$r'";
+    if ($cmd->{verb} eq 'ERR') {
+        # Old daemons: their parser croaks "unknown verb 'WHOAMI'" (ERR parse:
+        # …); a daemon whose parser knows the verb but whose dispatch does not
+        # answers "verb WHOAMI not handled".
+        return { supported => 0, error => $cmd->{msg} }
+            if $cmd->{msg} =~ /unknown verb\s+'?WHOAMI|verb WHOAMI not handled/i;
+        croak "WHOAMI: $cmd->{msg}";
+    }
+    croak "WHOAMI: unexpected reply '$r'" unless $cmd->{verb} eq 'OK';
+    my $okv = $cmd->{kv} || {};
+    # Every WHOAMI answer carries whoami=1. Any other OK is a late reply to
+    # an earlier verb (a STATUS that timed out): the stream is out of step.
+    croak "WHOAMI: unexpected reply (out of sync): '$r'" unless $okv->{whoami};
+    require NetMgr::WhoAmI;
+    return {
+        supported => 1,
+        kv        => $okv,
+        perms     => NetMgr::WhoAmI::decode_blob($okv->{perms_b64})   || [],
+        records   => NetMgr::WhoAmI::decode_blob($okv->{records_b64}) || {},
+    };
+}
+
 # FORWARD slot=N target=IP:PORT — ask the daemon to wire its
 # loopback:slot to IP:PORT for the lifetime of this connection.
 # Returns the OK kv hashref ({slot, method}) or croaks on ERR.
@@ -708,6 +751,10 @@ sub auth {
     my $c2 = parse_line($r2);
     croak "auth: $c2->{msg}" if $c2->{verb} eq 'ERR';
     croak "auth: unexpected reply '$r2'" unless $c2->{verb} eq 'OK';
+    # The daemon names the granted scope (full, chat, update, ...); keep it
+    # for callers that report it (net-whoami against pre-WHOAMI daemons).
+    $self->{auth_scope}  = ($c2->{kv} || {})->{scope};
+    $self->{auth_key_id} = $key_id;
     return 1;
 }
 

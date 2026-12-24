@@ -1,0 +1,459 @@
+#!/usr/bin/perl
+# net-whoami — ask net-mgr what it knows about you.
+#
+# Asks a daemon the WHOAMI verb and prints, in short sections: who answered;
+# how the connection looks from there (your address and port as the daemon
+# sees them, the listener it arrived on, whether it counts as loopback — full
+# trust — and whether a forward or tunnel is behind that); whether you are
+# authenticated and, if a sign-in failed, why; what this connection may do
+# there and why; and what the daemon's database holds for your addresses,
+# MACs and hostname (machine records, names, interfaces, leases,
+# reservations), with plain warnings when something looks wrong.
+#
+# It sends this host's own view along (hostname, MACs, addresses) so the
+# daemon can report mismatches ("you say lenny, I have this address as
+# lenny-air"; "your MACs are two machine records").
+#
+# A daemon older than WHOAMI answers "unknown verb". net-whoami then
+# reconstructs what it can from STATUS and table snapshots and says so.
+#
+# Trust: the first daemon (--listen, --server or the discovered one) and,
+# with --all-daemons, the local one at 127.0.0.1:7531 get the hints and,
+# with --auth, a signed AUTH. Mesh members found through another daemon's
+# peers table get neither: those rows are written from whatever answered on
+# the LAN, and the AUTH signature is not bound to a daemon, so a rogue there
+# could relay it. --auth-mesh also signs in to members that are [servers]
+# hosts in the config.
+#
+# Usage:
+#   net-whoami                       # discovered daemon (loopback first)
+#   net-whoami --listen HOST[:PORT]  # a specific daemon
+#   net-whoami --server NAME         # a [servers] entry
+#   net-whoami --auth                # sign in first, then ask
+#   net-whoami --all-daemons         # local + discovered + every live mesh member
+#   net-whoami --json                # machine-readable
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Socket ();
+use NetMgr::Client;
+use NetMgr::Config;
+use NetMgr::Protocol qw(parse_line);
+use NetMgr::WhoAmI;
+use NetMgr::Addr qw(split_hostport join_hostport);
+
+my %opt = (timeout => 10);
+GetOptions(\%opt,
+    'listen|l=s', 'server|s=s', 'auth|a', 'auth-mesh', 'key-id=s', 'key-file|key=s',
+    'json|j', 'all-daemons|all|A', 'skip=s@', 'timeout|t=i',
+    'hostname=s', 'no-hints', 'no-local', 'lan-probe', 'dry-run|n', 'help|h',
+    'describe',
+) or usage(2);
+usage(0) if $opt{help};
+if ($opt{describe}) {
+    print "name: net-whoami\n";
+    print "description: show what net-mgr daemons know about this host and connection\n";
+    exit 0;
+}
+if ($opt{'auth-mesh'} && !($opt{auth} && $opt{'all-daemons'})) {
+    print STDERR "net-whoami: --auth-mesh needs --auth and --all-daemons\n";
+    usage(2);
+}
+
+# ---- --skip: addresses, host:port endpoints or names ---------------------------
+# A name matches a member or [servers] name, and every address it resolves to.
+my %addr_cache;
+my $servers_set;    # is_configured_server's cache
+my $have_skip = grep { length } map { split /[,\s]+/ } @{ $opt{skip} || [] };
+my $is_skipped = NetMgr::WhoAmI::skip_matcher($opt{skip}, resolve => \&addrs_of);
+
+my $listen = $opt{listen};
+if (!defined $listen && defined $opt{server}) {
+    $listen = NetMgr::Config->resolve_server($opt{server})
+        or die "net-whoami: unknown server '$opt{server}'\n";
+}
+
+my $local = gather_local();
+my $hints = $opt{'no-hints'} ? { macs => [], ips => [] } : $local->{hints};
+
+# ---- first round: the explicit or discovered daemon, plus loopback --------
+my @views;
+my %asked;       # endpoints asked, as dialed and as the socket really connected
+my %answered;    # member names that answered
+if (defined $listen) {
+    push @views, ask(norm_ep($listen), undef, role => 'primary',
+                     names => [ defined $opt{server} ? $opt{server} : () ]);
+} else {
+    my $cli = eval { discover() };
+    if ($cli) {
+        push @views, ask($cli->{listen}, $cli, role => 'primary');
+    } else {
+        push @views, { endpoint => 'discover', error => clean_err($@ // 'no daemon') };
+    }
+}
+if ($opt{'all-daemons'} && !$asked{'127.0.0.1:7531'}) {
+    push @views, ask('127.0.0.1:7531', undef, role => 'loopback');
+}
+
+# ---- second round: every mesh member some daemon reports as up --------------
+if ($opt{'all-daemons'} && $opt{'dry-run'}) {
+    print "asked: $_->{endpoint}", ($_->{error} ? " ($_->{error})" : ''), "\n" for @views;
+    print "would ask: $_->{ep} ($_->{member})\n"
+        for NetMgr::WhoAmI::mesh_targets(\@views, asked => \%asked, skip => $is_skipped);
+    exit 0;
+}
+if ($opt{'all-daemons'}) {
+    for my $t (NetMgr::WhoAmI::mesh_targets(\@views, asked => \%asked, skip => $is_skipped)) {
+        next if $asked{ $t->{ep} } || $answered{ lc $t->{member} };
+        push @views, ask($t->{ep}, undef, role => 'mesh', names => [ $t->{member} ],
+                         connect_timeout => 3);
+    }
+}
+
+# ---- output ------------------------------------------------------------------
+# Every string is UTF-8 bytes (see NetMgr::WhoAmI::decode_blob), so nothing
+# here adds an encoding layer.
+if ($opt{json}) {
+    print NetMgr::WhoAmI::report_json($local, \@views, compare => $opt{'all-daemons'});
+} else {
+    print NetMgr::WhoAmI::render_local($local) unless $opt{'no-local'};
+    for my $v (@views) {
+        print "\n", NetMgr::WhoAmI::render_text($v, auth_hint => !$opt{auth});
+    }
+    if ($opt{'all-daemons'}) {
+        print "\nSide by side\n\n", NetMgr::WhoAmI::compare_views(\@views);
+    }
+}
+exit((grep { !$_->{error} } @views) ? 0 : 1);
+
+# ---- helpers ---------------------------------------------------------------------
+
+sub norm_ep {
+    my ($ep) = @_;
+    my ($h, $p) = split_hostport($ep);
+    $h = '127.0.0.1' unless defined $h && length $h;
+    $p = 7531 unless defined $p && length $p;
+    return join_hostport($h, $p);
+}
+
+sub clean_err {
+    my ($e) = @_;
+    $e //= 'unknown error';
+    $e =~ s/ at \S+ line \d+.*//s;
+    chomp $e;
+    return $e;
+}
+
+# Canonical addresses of a host: itself when it is an IP literal, else what
+# it resolves to (cached). A lookup, never a connection.
+sub addrs_of {
+    my ($h) = @_;
+    return () unless defined $h && length $h;
+    my $c = NetMgr::WhoAmI::canon_ip($h);
+    return ($c) if defined $c;
+    return @{ $addr_cache{ lc $h } //= do {
+        my ($err, @res) = Socket::getaddrinfo($h, undef, { socktype => Socket::SOCK_STREAM() });
+        my %s;
+        [ $err ? () : grep { defined && !$s{$_}++ } map {
+            my ($e, $ip) = Socket::getnameinfo($_->{addr}, Socket::NI_NUMERICHOST(), Socket::NIx_NOSERV());
+            $e ? undef : NetMgr::WhoAmI::canon_ip($ip)
+        } @res ];
+    } };
+}
+
+# The daemon to ask when neither --listen nor --server is given: the
+# NetMgr::Client discovery ladder ($NET_MGR_LISTEN, the [servers] default,
+# loopback, the last daemon used, the other [servers] entries), minus every
+# candidate --skip names, BEFORE any of them is dialed. The LAN /24 probe
+# (--lan-probe) connects to every address there, so it is not run with --skip.
+sub discover {
+    my (undef, undef, $dname) = eval { NetMgr::Config->servers };
+    my $probe = $opt{timeout} < 5 ? $opt{timeout} : 5;
+    my $try = sub {
+        my ($host, $port) = @_;
+        return NetMgr::Client::_probe_endpoint('NetMgr::Client',
+            host => $host, port => $port, probe_timeout => $probe,
+            timeout => $opt{timeout}, consumer => "net-whoami.$$");
+    };
+    my @errors;
+    for my $c (NetMgr::Client::_build_candidates()) {
+        my $ep = join_hostport($c->{host}, $c->{port});
+        my @names = $c->{label} =~ /\A\[servers\] (.+)\z/ ? ($1) : ();
+        push @names, $dname if $c->{label} eq 'config default' && defined $dname;
+        if ($is_skipped->($c->{host}, $c->{port}, @names)) {
+            push @errors, "$c->{label} ($ep): skipped (--skip)";
+            next;
+        }
+        my ($cli, $err) = $try->($c->{host}, $c->{port});
+        if ($cli) {
+            NetMgr::Client::_cache_write($c->{host}, $c->{port});
+            warn "[net-mgr] discover: using $c->{label} ($ep)\n" if $c->{noisy};
+            return $cli;
+        }
+        push @errors, "$c->{label} ($ep): $err";
+    }
+    if ($opt{'lan-probe'}) {
+        if ($have_skip) {
+            push @errors, 'LAN probe: not run with --skip (it connects to every address of the local /24s)';
+        } elsif (my $w = NetMgr::Client::_lan_probe(budget => 2.0)) {
+            my $ep = join_hostport($w->{host}, $w->{port});
+            my ($cli, $err) = $try->($w->{host}, $w->{port});
+            if ($cli) {
+                NetMgr::Client::_cache_write($w->{host}, $w->{port});
+                warn "[net-mgr] discover: LAN probe found $ep\n";
+                return $cli;
+            }
+            push @errors, "LAN probe ($ep): $err";
+        }
+    }
+    die "connect: no reachable net-mgr daemon (tried " . join('; ', @errors) . ")\n";
+}
+
+# Is host:port one of the config's [servers] entries (by address)? Only
+# those fan-out targets may get AUTH, and only with --auth-mesh.
+sub is_configured_server {
+    my ($host, $port) = @_;
+    $port ||= 7531;
+    $servers_set //= do {
+        my %s;
+        my ($srv, $def) = eval { NetMgr::Config->servers };
+        for my $e (values(%{ $srv || {} }), (defined $def ? $def : ())) {
+            my ($h, $p) = split_hostport($e);
+            next unless defined $h && length $h;
+            $p = 7531 unless defined $p && length $p;
+            $s{ lc($h) . "|$p" } = 1;
+            $s{"$_|$p"} = 1 for addrs_of($h);
+        }
+        \%s;
+    };
+    return 1 if $servers_set->{ lc($host // '') . "|$port" };
+    return (grep { $servers_set->{"$_|$port"} } addrs_of($host)) ? 1 : 0;
+}
+
+sub new_client {
+    my ($ep, %ao) = @_;
+    my $cli = NetMgr::Client->new(listen => $ep,
+        timeout => $ao{connect_timeout} // $opt{timeout});
+    $cli->{timeout} = $opt{timeout};
+    $cli->hello(consumer => "net-whoami.$$");
+    return $cli;
+}
+
+# Ask one daemon. $cli is an already-greeted client (from discovery) or undef.
+#   role => primary  (--listen/--server/discovered) | loopback (127.0.0.1:7531
+#           with --all-daemons) | mesh (found through another daemon's peers)
+#   names => [...] other names of the target, for --skip
+sub ask {
+    my ($ep, $cli, %ao) = @_;
+    my $role = $ao{role} // 'primary';
+    $ep = norm_ep($ep);
+    $asked{$ep} = 1;
+    my ($host, $port) = split_hostport($ep);
+    my %v = (endpoint => $ep, local => $local, role => $role);
+    if (!$cli && $is_skipped->($host, $port, @{ $ao{names} || [] })) {
+        $v{error} = 'skipped (--skip)';
+        return \%v;
+    }
+    # Hints and AUTH go to the daemons this run was pointed at; a mesh member
+    # came out of a peers row anyone answering on the LAN can write.
+    my $send_hints = $role ne 'mesh';
+    my $sign = $opt{auth}
+        && ($role ne 'mesh' || ($opt{'auth-mesh'} && is_configured_server($host, $port)));
+    $v{hints_sent} = $send_hints ? 1 : 0;
+    if ($opt{auth} && !$sign) {
+        $v{auth_skipped} = 'a mesh member found through another daemon: --auth signs in only to the first daemon'
+            . ($opt{'auth-mesh'} ? ' and to [servers] hosts, and this is not one' : ' (--auth-mesh adds [servers] hosts)');
+    }
+    my $budget = $opt{timeout} * 6 + 10;
+    my $ok = eval {
+        local $SIG{ALRM} = sub { die "no answer within ${budget}s\n" };
+        alarm $budget;
+        $cli ||= new_client($ep, %ao);
+        $cli->hello(consumer => "net-whoami.$$") unless $cli->{greeted};
+        # STATUS. A reply that misses the timeout still arrives later and
+        # would be read as the answer to the next verb, so on a timeout this
+        # connection is dropped and a new one carries on.
+        my $r = $cli->send_recv('STATUS');
+        if (!defined $r) {
+            $v{status_error} = "no STATUS reply within $opt{timeout}s (asked the rest on a new connection)";
+            $v{status} = {};
+            eval { close $cli->{sock} };
+            $cli = new_client($ep, %ao);
+        } else {
+            my $c = eval { parse_line($r) };
+            if ($c && $c->{verb} eq 'OK') {
+                $v{status} = $c->{kv} || {};
+            } else {
+                $v{status} = {};
+                $v{status_error} = $c && $c->{verb} eq 'ERR' ? "STATUS: $c->{msg}" : "STATUS: bad reply '$r'";
+            }
+        }
+        my $s = $cli->{sock};
+        $v{sock_local} = join_hostport(eval { $s->sockhost } // '?', eval { $s->sockport } // 0);
+        if (defined(my $ph = eval { $s->peerhost })) {
+            $v{sock_peer} = join_hostport($ph, eval { $s->peerport } // $port);
+            $asked{ norm_ep($v{sock_peer}) } = 1;
+        }
+        if ($sign) {
+            my %aa = (key_id => $opt{'key-id'} // $local->{key}{key_id},
+                      fingerprint => $local->{key}{fingerprint});
+            my $aok = eval {
+                $cli->auth(
+                    (defined $opt{'key-id'}   ? (key_id   => $opt{'key-id'})   : ()),
+                    (defined $opt{'key-file'} ? (key_file => $opt{'key-file'}) : ()),
+                );
+                1;
+            };
+            $aa{ok} = $aok ? 1 : 0;
+            $aa{scope} = $cli->{auth_scope} if $aok;
+            $aa{error} = clean_err($@) unless $aok;
+            $aa{error} =~ s/^auth:\s*// if defined $aa{error};
+            $v{auth_attempt} = \%aa;
+        }
+        my $w = $cli->whoami($send_hints ? NetMgr::WhoAmI::hints_kv($hints) : ());
+        if ($w->{supported}) {
+            $v{supported}  = 1;
+            $v{kv}         = $w->{kv};
+            $v{perms}      = $w->{perms};
+            $v{records}    = $w->{records};
+            $v{mismatches} = $w->{records}{mismatches} || [];
+            delete $v{kv}{$_} for qw(perms_b64 records_b64);
+        } else {
+            $v{supported} = 0;
+            $v{unsupported_reason} = $w->{error};
+            reconstruct(\%v, $cli, $send_hints ? $hints : { macs => [], ips => [] });
+        }
+        if ($opt{'all-daemons'}) {
+            $v{peers} = eval { $cli->snapshot(90, 'peers', where => "cluster_member != ''") } || [];
+        }
+        eval { $cli->bye };
+        alarm 0;
+        1;
+    };
+    alarm 0;
+    $v{error} = clean_err($@) unless $ok;
+    if (!$v{error}) {
+        my $m = ($v{kv} || {})->{daemon_member} // ($v{status} || {})->{cluster_member};
+        $answered{ lc $m } = 1 if defined $m && length $m;
+    }
+    return \%v;
+}
+
+# Client-side reconstruction for daemons without WHOAMI: the same record
+# collector, fed by SUBSCRIBE snapshots instead of SQL.
+sub reconstruct {
+    my ($v, $cli, $h) = @_;
+    $v->{reconstructed} = 1;
+    my $sub = 100;
+    my $select = NetMgr::WhoAmI::snapshot_select(sub {
+        my ($table, $where) = @_;
+        return $cli->snapshot($sub++, $table, where => $where);
+    });
+    $v->{records} = NetMgr::WhoAmI::collect_records($select, peer_ips => [], hints => $h);
+    my @ips = @{ $h->{ips} || [] };
+    if (@ips) {
+        my $w = NetMgr::WhoAmI::where_clause(any => { host => \@ips });
+        $v->{mesh_rows} = eval { $cli->snapshot($sub++, 'peers', where => "($w) AND cluster_member != ''") } || [];
+    }
+    # The answering daemon's own addresses (its <member>:self rows), to tell
+    # whether the endpoint we dialed is that host or a forward to it.
+    if (my $m = ($v->{status} || {})->{cluster_member}) {
+        (my $q = "$m:self") =~ s/'/''/g;
+        my $rows = eval { $cli->snapshot($sub++, 'addresses', where => "source = '$q'") } || [];
+        my %s; $v->{daemon_self_addrs} = [ grep { !$s{$_}++ } map { $_->{addr} } @$rows ];
+    }
+    $v->{mismatches} = NetMgr::WhoAmI::mismatches($v->{records},
+        hints => $h, peer_addr => undef, is_loopback => 0);
+}
+
+sub gather_local {
+    my %l;
+    my $h = $opt{hostname};
+    if (!defined $h) {
+        chomp($h = `hostname 2>/dev/null` // '');
+        if (!length $h) { require Sys::Hostname; $h = Sys::Hostname::hostname() // '' }
+        $h =~ s/\r//g;
+    }
+    $l{hostname} = lc $h;
+
+    my $nics = [];
+    my $have = sub { my ($c) = @_; grep { -x "$_/$c" } split /:/, ($ENV{PATH} // '') . ':/sbin:/usr/sbin' };
+    if ($have->('ip')) {
+        my $addr = `ip -o addr 2>/dev/null` // '';
+        my $link = `ip -o link 2>/dev/null` // '';
+        $nics = NetMgr::WhoAmI::parse_ip_addr($addr, NetMgr::WhoAmI::parse_ip_link($link)) if length $addr;
+    }
+    if (!@$nics && $have->('ifconfig')) {
+        my $t = `ifconfig -a 2>/dev/null` // '';
+        $nics = NetMgr::WhoAmI::parse_ifconfig($t) if length $t;
+    }
+    if (!@$nics && ($^O =~ /cygwin|msys|MSWin32/ || $have->('ipconfig') || $have->('ipconfig.exe'))) {
+        my $t = `ipconfig /all 2>/dev/null` // '';
+        $nics = NetMgr::WhoAmI::parse_ipconfig($t) if length $t;
+    }
+    $l{nics} = $nics;
+    # Every address of this host, bridges included (the hints leave those
+    # out); warnings use it to tell "the daemon sees one of my addresses".
+    my %s;
+    $l{addrs} = [ grep { !$s{$_}++ && !NetMgr::WhoAmI::is_loopback_ip($_) }
+                  map { @{ $_->{ips} || [] } } @$nics ];
+
+    my $kf  = $opt{'key-file'} // NetMgr::Client::_default_key_file();
+    my $kid = $opt{'key-id'}   // NetMgr::Client::_default_key_id();
+    my %k = (key_id => $kid);
+    if (defined $kf) {
+        $k{file} = $kf;
+        my $pub = "$kf.pub";
+        if (-r $pub) {
+            if (open my $fh, '-|', 'ssh-keygen', '-lf', $pub) {
+                my $out = <$fh> // '';
+                close $fh;
+                if ($out =~ /^(\d+)\s+(SHA256:\S+)\s+.*\(([^)]+)\)\s*$/) {
+                    @k{qw(bits fingerprint type)} = ($1, $2, $3);
+                }
+            }
+            if (!$k{fingerprint} && open my $ph, '<', $pub) {
+                my ($fp, $type) = NetMgr::WhoAmI::pubkey_fingerprint(scalar <$ph>);
+                close $ph;
+                @k{qw(fingerprint type)} = ($fp, $type) if $fp;
+            }
+        }
+    }
+    $l{key} = \%k;
+    $l{hints} = NetMgr::WhoAmI::hints_from_local(\%l);
+    return \%l;
+}
+
+sub usage {
+    my ($rc) = @_;
+    print STDERR <<'USAGE';
+net-whoami — show what net-mgr daemons know about you
+
+  net-whoami                          discovered daemon (loopback first)
+  net-whoami --listen HOST[:PORT]     a specific daemon
+  net-whoami --server NAME            a [servers] entry from the config
+  net-whoami --auth                   sign in with your SSH key first
+  net-whoami --all-daemons            loopback + discovered + live mesh members
+  net-whoami --json                   machine-readable
+
+Options:
+  --key-file FILE      key to sign with (default ~/.ssh/id_ed25519, id_rsa, id_ecdsa)
+  --key-id ID          identity to sign as (default $USER@$(hostname))
+  --auth-mesh          with --auth --all-daemons: also sign in to mesh members
+                       that are [servers] hosts (others never get AUTH)
+  --skip ADDR[,ADDR]   never contact these addresses, endpoints or names
+                       (member or [servers] names; repeatable)
+  --timeout SECS       per-connection I/O timeout (default 10; mesh members
+                       get 3s to accept the connection)
+  --hostname NAME      claim this hostname instead of `hostname`
+  --no-hints           do not send this host's hostname/MACs/addresses
+                       (mesh members never get them)
+  --no-local           do not print the "This host" section
+  --lan-probe          let discovery fall back to a LAN /24 probe (not with --skip)
+  --dry-run            with --all-daemons: ask the first daemons, then only
+                       list the mesh members it would ask
+USAGE
+    exit($rc // 0);
+}

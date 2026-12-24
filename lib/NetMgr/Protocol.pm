@@ -98,6 +98,23 @@ package NetMgr::Protocol;
 #                                              off, so any caller reaches the
 #                                              runner unless the operator
 #                                              tightens the gate.
+#   WHOAMI [hostname=H] [macs=MAC,...] [ips=IP,...]
+#                                            -- open to every connection.
+#                                              What this daemon knows about
+#                                              the caller: daemon identity,
+#                                              transport as seen here
+#                                              (peer, listener, loopback and
+#                                              who holds the other end, mesh
+#                                              match, HELLO), AUTH state,
+#                                              permissions (perms_b64) and
+#                                              the DB records tied to the
+#                                              caller (records_b64), both
+#                                              base64 JSON. Hints are the
+#                                              client's own view. Fields
+#                                              with no value are left out
+#                                              (0 flags are sent). Older
+#                                              daemons answer ERR parse:
+#                                              unknown verb 'WHOAMI'.
 #   BYE
 #
 # Replies (server → client):
@@ -191,6 +208,9 @@ sub parse_line {
     elsif ($verb eq 'REFRESH')        { $cmd->{kv} = _parse_kv_only(\@toks) }
     elsif ($verb eq 'BYE')       { croak "BYE takes no args" if @toks }
     elsif ($verb eq 'STATUS')    { croak "STATUS takes no args" if @toks }
+    # What the daemon knows about the caller; optional hints are the
+    # client's own view (hostname=, macs=a,b, ips=x,y).
+    elsif ($verb eq 'WHOAMI')    { $cmd->{kv} = _parse_kv_only(\@toks) }
     elsif ($verb eq 'UNSUB') {
         my $kv = _parse_kv_only(\@toks);
         croak "UNSUB requires sub=" unless defined $kv->{sub};
