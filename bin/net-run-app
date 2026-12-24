@@ -1,6 +1,6 @@
 #!/usr/bin/perl
-# net-run-app — generic wrapper that resolves a host alias to its
-# best current IP via net-lookup, then exec's an underlying app
+# net-run-app — generic wrapper that resolves a host alias to the best
+# address that answers from here, then exec's an underlying app
 # (ssh/sftp/scp/rsync/mosh/vncviewer/...) with the destination
 # rewritten in place.
 #
@@ -27,20 +27,110 @@
 #                  for rsync and scp.
 #   vnc-style    — host[:display|::port].
 #
-# The host alias is resolved with `net-lookup --verify` — the exact name
-# (=$host) first, then `$host.*` as a fallback for interface-suffix aliases —
-# so a dead candidate IP doesn't get handed to the app, and a precise alias
-# isn't hijacked by a longer-named sibling. A leading
-# `--server NAME` or `--listen HOST:PORT` (before the host token) is
-# forwarded to that net-lookup call, picking which net-mgr daemon does
-# the resolving (see ~/.config/net-mgr/config [servers]). If the original
-# token had no user@ prefix and the corresponding ssh_config(5) entry
-# has a User= directive, we look it up via `ssh -G` and put it back
-# (otherwise `ssh some-alias` and `ssh some-alias-IP` would behave
-# differently w.r.t. the user).
+# Choosing the address. One `net-lookup --exact HOST --legs --tsv` call
+# returns every address net-mgr knows for the name, ranked on the fleet's
+# view (identity, then liveness, then path; HOST itself before its
+# interface legs such as HOST-air). Only this machine knows what it can
+# reach — a laptop on Wi-Fi may not route to the wired VLAN, a dongle may be
+# unplugged, a fresh address may sit behind client isolation — so every
+# candidate then gets a TCP connect to the port the app is about to use, all
+# at once (NetMgr::Reach), and the best-RANKED one that opens wins: a rank 1
+# that answers a few ms after rank 2 still gets the session. When the winner
+# is not rank 1, one line on stderr says so. A name net-mgr doesn't know is
+# passed through unchanged, so `net-ssh some.internet.host` still goes
+# through DNS. A name it knows where nothing answers from here goes through
+# a jump host instead, when there is one (below); else it prints the
+# candidate table and exits 255 — no silent fall-back to DNS (which hands out
+# reservations of NICs that are long gone), and never a Wake-on-LAN.
+#
+# Jump hosts. A laptop on Wi-Fi behind client isolation, or one that cannot
+# route to the wired VLAN, often reaches a host through a machine that is on
+# every subnet: by default the cluster master the answering daemon names
+# (STATUS cluster_master, e.g. nas3), else `via = HOST[,HOST...]` in
+# ~/.net-run-app.conf (top level, [default], or the link's own section;
+# `via = none` turns it off), else none; --via HOST forces it (no direct
+# probe), --no-via disables it. Never the target itself or this machine. The
+# jump host is looked up and probed like any host, on its own ssh port; then
+# ONE control master is opened to it — `ssh -fNM -S SOCKET -o
+# ControlPersist=60 ... JUMP`, by the jump's own name with HostName=its probed
+# address (so the user's ssh_config for it applies; HostKeyAlias=NAME unless
+# known_hosts holds its key under the address) but none of the forwards,
+# tunnels or local commands its Host block may set (ClearAllForwardings
+# etc.), the socket in a private 0700 directory, BatchMode=yes unless stdin
+# is a terminal (so a script never hangs on a password prompt; on a terminal
+# ssh may ask, after a line naming the jump host). Through it the
+# target's candidates are tried at once, one `ssh -S SOCKET -W ADDR:PORT JUMP`
+# channel each; the best-ranked one whose channel opens wins (a short grace
+# lets a better-ranked one finish), the rest are killed. Then one line on
+# stderr — "<link>: <host>: no direct path from here; going through <jump> to
+# <ip>" — and the app runs through the same master: ssh/sftp/scp with -o
+# ProxyCommand='ssh -S SOCKET ... -W [%h]:%p JUMP' (rsync inside its --rsh), the
+# VNC viewer at 127.0.0.1::PORT forwarded by the master (ssh -O forward -L),
+# --x11vnc's ssh with the same ProxyCommand. The master exits 60 s after its
+# last channel closes (so a forward nobody uses dies too). mosh (UDP) and
+# rsync's daemon protocol (host::module, rsync://) cannot hop and say so.
+# When the master cannot be opened (the key is not accepted, the host key is
+# unknown in BatchMode) that is said, with the candidate table, and the run
+# exits 255. Going through a jump host needs an ssh login there that works
+# from here. No host key is recorded for an address reached that way.
+# Where ssh cannot carry channels through a master (Cygwin, MSYS2, Windows'
+# OpenSSH; or the probes show it) there is no master: each probe and the
+# app's ProxyCommand log in to the jump on their own, as ssh -J does, and the
+# viewer gets an `ssh -f -L ... JUMP sleep 60` of its own (_hop_mux).
+#
+# The probed port is the app's own: for ssh/mosh/sftp/scp/rsync-over-ssh
+# (and --x11vnc) what `ssh -G` says for each candidate ADDRESS, with the
+# command line's ssh options and the settings carried from the alias (below)
+# — so -p/-P/-o Port=, the alias's Port, and a Host block that matches the
+# address itself ("Host 10.9.*  Port 2200") all count, as they will when the
+# app connects; rsync's daemon 873 for host::module (or --port); vnc 5900+N
+# for host:N (N < 100 — a bigger N is the port itself, as vncviewer reads it)
+# and P for host::P. When ssh would reach an address through ProxyJump/
+# ProxyCommand (the alias's, the command line's, or one a Host block for the
+# address sets) a probe from here says nothing about that path: such an
+# address is acceptable unprobed, in rank order (only better-ranked addresses
+# are probed), and when it applies to every address (or vncviewer goes
+# through -via) rank 1 is used unprobed. mosh is always probed directly: its
+# own ProxyCommand (mosh --fake-proxy) beats any configured proxy. The SSH
+# host key is recorded against the alias (net-lookup --record-key) only when
+# tcp/22 on the chosen address was seen open, and never under
+# NET_RUN_APP_NO_RECORD=1.
+#
+# Leading options, consumed only before the first token that isn't one of
+# them, by exact name — so app options (rsync --ipv4, vncviewer -Param, ...)
+# always reach the app:
+#   --server NAME | --listen HOST:PORT   which net-mgr daemon resolves the
+#                  alias (see ~/.config/net-mgr/config [servers]); forwarded
+#                  verbatim to net-lookup
+#   --list         print the ranked, probed candidates to stderr (and, when it
+#                  would go through a jump host, that host's candidates, its
+#                  control master and the probes through it); run nothing
+#   --ip ADDR      use ADDR: no lookup, no probe
+#   --no-probe     take rank 1 without probing
+#   --probe-ms N   connect timeout per address (default 1500)
+#   --via HOST[,HOST...]   go through this jump host (no direct probe)
+#   --no-via       never go through a jump host
+#   --rescan, --x11vnc, --help   (below / usage())
+#
+# If the original token had no user@ prefix and the corresponding
+# ssh_config(5) entry has a User= directive, we take it from `ssh -G` and put
+# it back (otherwise `ssh some-alias` and `ssh some-alias-IP` would behave
+# differently w.r.t. the user). The alias's Port= and ProxyJump=/
+# ProxyCommand= are carried over for the same reason — the rewritten IP no
+# longer matches the alias's Host block: as -o options for ssh, sftp, scp
+# and --x11vnc; for rsync inside a new --rsh= (its -e command, or RSYNC_RSH,
+# or ssh, plus the options; not when a host::module or rsync:// token is on
+# the line, nor for a non-ssh remote shell); for mosh, Port only, in a new
+# --ssh=. scp and rsync start every ssh with the same options, so with two
+# remote hosts the settings travel only when both aliases want the same;
+# otherwise nothing is carried and each address is probed the way the app
+# will reach it without them.
+#
+# An older net-lookup without --tsv gets the previous behaviour: two
+# `net-lookup --verify` passes (the exact name, then NAME.*), no probe.
 #
 # Pass-through: numeric-IP destinations, no destination at all
-# (`ssh --version`), or apps not in our table all fall through with
+# (`ssh -V`), or apps not in our table all fall through with
 # argv unchanged.
 #
 # Cygwin: each link can advertise a list of well-known Windows
@@ -55,20 +145,71 @@
 
 use strict;
 use warnings;
+use FindBin;
+# RealBin, not Bin: the links (net-ssh, net-vnc, ...) may sit in another
+# directory than this script, and lib/ is next to the script itself.
+use lib "$FindBin::RealBin/../lib";
 use File::Basename qw(basename);
 use POSIX ();
 use File::Path     qw(make_path);
+use File::Temp     ();
+use Text::ParseWords qw(shellwords);
+use NetMgr::Reach  ();
 
 # ---- per-link layout table -----------------------------------------
 
 # Single-letter ssh flags whose following token is an argument.
 my %SSH_ARG_FLAGS = map { ('-' . $_) => 1 }
-    qw(B b c D E e F I i J L l m O o p Q R S W w);
+    qw(B b c D E e F I i J L l m O o P p Q R S W w);
 
-# Most rsync flags don't take a separate-token arg (they're either
-# bool short flags like -avP or long --opt=val). A few do.
-my %RSYNC_ARG_FLAGS = map { ('-' . $_) => 1 }
-    qw(e T B);   # -e remote-shell, -T temp-dir, -B block-size
+# sftp and scp take the port as -P (their -p preserves times) and have their
+# own set of argument-taking letters.
+my %SFTP_ARG_FLAGS = map { ('-' . $_) => 1 } qw(B b c D F i J l o P R S s X);
+my %SCP_ARG_FLAGS  = map { ('-' . $_) => 1 } qw(c D F i J l o P S X);
+
+# mosh: -p/--port is the UDP port (range), not ssh's; ssh's own options ride
+# in --ssh. The long ones take a separate value when written without '='.
+my %MOSH_ARG_FLAGS = map { $_ => 1 }
+    qw(-p --port --ssh --server --client --predict --family --bind-server
+       --experimental-remote-ip);
+
+# Every rsync option that takes a value, which rsync (popt) also accepts as the
+# NEXT token: "--chown kev:kev", "--exclude 'a:b'", "--usermap a:b". Unlisted,
+# that value looked like a host:path operand, was looked up, and either made
+# the run exit 255 or got rewritten into "--chown user@IP:kev". The list is
+# rsync 3.2.8's OPTION SUMMARY (man rsync; `rsync --help` gives the same),
+# daemon-side ones, the --cc/--zc/--zl aliases and the deprecated
+# --log-format (still taking its value as the next token) included.
+my %RSYNC_ARG_FLAGS = map { $_ => 1 }
+    qw(-e -B -f -M -T -@),
+    map { "--$_" } qw(address backup-dir block-size bwlimit cc checksum-choice
+       checksum-seed chmod chown compare-dest compress-choice compress-level
+       config confine-root contimeout copy-as copy-dest debug dparam
+       early-input exclude exclude-from files-from filter groupmap iconv
+       include include-from info link-dest log-file log-file-format log-format max-alloc
+       max-delete max-size min-size modify-window only-write-batch out-format
+       outbuf partial-dir password-file port protocol read-batch
+       remote-option rsh rsync-path skip-compress sockopts stderr stop-after
+       stop-at suffix temp-dir timeout usermap write-batch zc zl);
+
+# TigerVNC-style parameters that take a separate value ("-passwd FILE",
+# "-via GATEWAY", "-FullScreenMode All"); matched case-insensitively, with one
+# or two dashes. And its boolean ones, which take a following 0/1/true/false/
+# yes/no/on/off as their value but nothing else. vncviewer's grammar is
+# [parameters] [host][:display] with the LAST positional as the server, so the
+# host is taken from the end (rewrite_vnc), and a token right after a -Param
+# in neither list is only a fallback: it may be that parameter's value.
+my %VNC_ARG_PARAMS = map { lc($_) => 1 }
+    qw(passwd PasswordFile via geometry display SecurityTypes DesktopSize
+       Log MenuKey PreferredEncoding QualityLevel CompressLevel X509CA X509CRL
+       FullScreenMode FullScreenSelectedMonitors LowColorLevel LowColourLevel
+       PointerEventInterval CursorType);
+my %VNC_BOOL_PARAMS = map { lc($_) => 1 }
+    qw(AcceptClipboard AlertOnFatalError AlwaysCursor AutoSelect
+       CustomCompressLevel DotWhenNoCursor EmulateMiddleButton FullColor
+       FullColour FullScreen FullScreenAllMonitors FullscreenSystemKeys listen
+       Maximize NoJPEG ReconnectOnError RemoteResize SendClipboard SendPrimary
+       SetPrimary Shared UseIPv4 UseIPv6 ViewOnly);
 
 # Well-known Windows install paths to probe under Cygwin. First match
 # wins per (display label) entry — but we keep all matches in the
@@ -96,11 +237,11 @@ my %SPEC = (
     'net-ssh'   => { cmd => 'ssh',       layout => 'ssh',
                      arg_flags => \%SSH_ARG_FLAGS },
     'net-mosh'  => { cmd => 'mosh',      layout => 'ssh',
-                     arg_flags => \%SSH_ARG_FLAGS },
+                     arg_flags => \%MOSH_ARG_FLAGS },
     'net-sftp'  => { cmd => 'sftp',      layout => 'sftp',
-                     arg_flags => \%SSH_ARG_FLAGS },
+                     arg_flags => \%SFTP_ARG_FLAGS },
     'net-scp'   => { cmd => 'scp',       layout => 'rsync',
-                     arg_flags => \%SSH_ARG_FLAGS },
+                     arg_flags => \%SCP_ARG_FLAGS },
     'net-rsync' => { cmd => 'rsync',     layout => 'rsync',
                      arg_flags => \%RSYNC_ARG_FLAGS },
     'net-vnc'   => { cmd => 'vncviewer', layout => 'vnc',
@@ -108,237 +249,878 @@ my %SPEC = (
                      cygwin_candidates => \@CYGWIN_VNC_CANDIDATES },
 );
 
+# Leading net-run-app options: name => 1 when it takes a value.
+my %LEADING = (server => 1, listen => 1, ip => 1, 'probe-ms' => 1, via => 1,
+               list => 0, 'no-probe' => 0, 'no-via' => 0, rescan => 0, x11vnc => 0,
+               help => 0);
+
+# A jump host as --via or `via =` may name it: [user@]host, nothing an ssh
+# command line could read as an option (it is handed to ssh as the host).
+my $JUMP_RX = qr/^(?:[A-Za-z0-9_][A-Za-z0-9._-]*\@)?[A-Za-z0-9_][A-Za-z0-9._-]*\z/;
+
+our $SELF = basename($0);
+our @NM_LOOKUP_OPTS;        # --server/--listen, forwarded to net-lookup
+our %OPT;                   # the other leading options (parse_leading)
+our $IP_USED = 0;           # --ip answers the first lookup only
+our $VNC_VIA;               # vncviewer -via GATEWAY, when given (rewrite_vnc)
+our %LOOKUP_META;           # net-lookup's '#meta' line for the last target looked up
+our $HOP;                   # how the last lookup_host answer is reached through a jump
+our %JUMP_UP;               # jump spec => its resolved jump with a live master, this run
+our $MASTER_TIMEOUT = 20;   # s: a non-interactive control-master setup gets no longer
+our $HOP_MUX;               # 1: hop through one control master; 0: plain logins (_hop_mux)
+my  %SSH_G;                 # `ssh -G` output per (host, options)
+my  $MASTER_N = 0;          # control sockets opened by this run
+
+# What every ssh to a jump host is told, besides its own options: none of
+# the forwards, tunnels or local commands the user's ssh_config may give it —
+# those are for the user's own sessions, and a -fNM master would set them up
+# for the whole hop (a SOCKS port on all interfaces, a RemoteForward on the
+# jump), or die of them when one is taken (ExitOnForwardFailure).
+my @JUMP_QUIET = ('-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+                  '-o', 'Tunnel=no', '-o', 'PermitLocalCommand=no');
+# A plain (unshared) login to the jump host: never a control socket, the
+# user's ControlMaster/ControlPath included (no use where sharing is broken).
+my @JUMP_PLAIN = ('-o', 'ControlMaster=no', '-o', 'ControlPath=none');
+# ssh -v once it is logged in (OpenSSH 7 and later say one or the other).
+my $JUMP_AUTHED_RX = qr/\bAuthenticated to |\bAuthentication succeeded\b/;
+# A mux client the master cannot serve at all, whatever the target.
+my $MUX_BROKEN_RX  = qr/send fds failed|mm_send_fd|mm_receive_fd|descriptor passing|(?:read from|write to) master failed/i;
+
+# Why a connection cannot go through a jump host.
+my $NO_HOP_DAEMON = "rsync's daemon protocol (host::module, rsync://, tcp/873) cannot go through a "
+                  . "jump host; host:path (rsync over ssh) can";
+my $NO_HOP_MOSH   = "mosh needs a direct UDP path to the host (ssh only starts its server), so it "
+                  . "cannot go through a jump host; net-ssh can";
+
+main() unless caller;
+
 # ---- main dispatch -------------------------------------------------
 
-my $self = basename($0);
-my $spec = $SPEC{$self};
-unless ($spec) {
-    die "$self: unknown link name (expected one of: "
-      . join(', ', sort keys %SPEC) . ")\n";
-}
-
-# --rescan (must come first in argv) drops any saved Cygwin-launcher
-# entry for this link before we proceed, so the next pass re-probes.
-if (@ARGV && $ARGV[0] eq '--rescan') {
-    shift @ARGV;
-    config_clear_link($self);
-    print STDERR "$self: cleared saved launcher (will re-probe)\n";
-}
-
-# --x11vnc: SSH to host, start x11vnc on :display, tunnel back, connect viewer.
-if ($self eq 'net-vnc' && @ARGV && $ARGV[0] eq '--x11vnc') {
-    shift @ARGV;
-    _x11vnc_connect(@ARGV);
-    exit 0;
-}
-
-# Leading --server NAME / --listen ADDR (before the host token) choose which
-# net-mgr daemon resolves the alias. They're forwarded verbatim to the
-# net-lookup child, so net-ssh/net-vnc honour ~/.config/net-mgr/config
-# [servers] exactly like net-lookup does. Anything else is left for the
-# underlying app (ssh/vnc/…).
-our @NM_LOOKUP_OPTS;
-while (@ARGV && $ARGV[0] =~ /^--(server|listen)(?:=(.*))?$/) {
-    my ($opt, $val) = ($1, $2);
-    shift @ARGV;
-    if (!defined $val) {
-        die "$self: --$opt needs a value\n" unless @ARGV;
-        $val = shift @ARGV;
-    }
-    push @NM_LOOKUP_OPTS, "--$opt", $val;
-}
-
-my @new_argv = @ARGV;       # mutated in place by the rewriters
-my $resolved_host;          # set by vnc rewriter for cygwin override
-if    ($spec->{layout} eq 'ssh')   { rewrite_ssh_like(\@new_argv, $spec, 0) }
-elsif ($spec->{layout} eq 'sftp')  { rewrite_ssh_like(\@new_argv, $spec, 1) }
-elsif ($spec->{layout} eq 'rsync') { rewrite_rsync_like(\@new_argv, $spec) }
-elsif ($spec->{layout} eq 'vnc')   { $resolved_host = rewrite_vnc(\@new_argv, $spec) }
-
-# Cygwin override: if the link has cygwin_candidates and we're on
-# Cygwin, swap the exec target for whatever's saved (or freshly
-# probed) in ~/.net-run-app.conf. The saved cmd template is
-# tokenised here; %HOST% expands to the rewritten destination
-# (already-resolved IP + any :display/::port tail).
-if (is_cygwin() && $spec->{cygwin_candidates} && defined $resolved_host) {
-    my $tmpl = config_get_cmd($self)
-            // probe_and_save_cygwin($self, $spec->{cygwin_candidates});
-    if (defined $tmpl) {
-        (my $expanded = $tmpl) =~ s/\Q%HOST%\E/$resolved_host/g;
-        my @cmd = split_cmd($expanded);
-        if (@cmd) {
-            exec { $cmd[0] } @cmd;
-            die "exec $cmd[0]: $!\n";
-        }
-    }
-}
-
-# Viewer backend selection for VNC connections.
-#
-# NET_VNC_VIEWER lets the caller force a specific viewer:
-#   - unset / "auto" : prefer remmina if installed, else vncviewer (legacy)
-#   - "remmina"      : force the remmina URI handoff
-#   - any other name : exec that viewer with vncviewer-style host::port argv
-#
-# Why this matters: remmina's `-c` handoff returns immediately (it hands
-# the connection to the background remmina service rather than blocking).
-# Callers that tunnel via `ssh -L ... -N & viewer; kill $ssh` therefore
-# tear the tunnel down the instant remmina detaches, so the connection
-# dies.  Forcing a *blocking* viewer (vncviewer/xtigervnc/...) keeps the
-# tunnel up for the life of the viewer window.
-if ($spec->{layout} eq 'vnc' && !is_cygwin() && defined $resolved_host) {
-    my $viewer = $ENV{NET_VNC_VIEWER};
-    $viewer = undef if defined $viewer && (!length $viewer || $viewer eq 'auto');
-
-    # Explicit non-remmina viewer: exec it directly with the already-
-    # rewritten vncviewer-style argv (host::port / host:display).
-    if (defined $viewer && $viewer ne 'remmina') {
-        my $bin = _find_exe($viewer) // $viewer;
-        exec { $bin } $bin, @new_argv;
-        die "exec $bin: $!\n";
+sub main {
+    my $spec = $SPEC{$SELF};
+    unless ($spec) {
+        if (@ARGV && $ARGV[0] =~ /^--?h(?:elp)?\z/) { print usage(); exit 0 }
+        print STDERR "$SELF: unknown link name (expected one of: "
+                   . join(', ', sort keys %SPEC) . ")\n\n", usage();
+        exit 2;
     }
 
-    # Remmina (forced via "remmina", or auto-detected when not forced):
-    # convert the host:display / host::port syntax to a remmina URI.
-    if (!defined $viewer || $viewer eq 'remmina') {
-        my $remmina = _find_exe('remmina');
-        if (defined $remmina) {
-            my ($h, $port);
-            if ($resolved_host =~ /^([^:]+)::(\d+)$/) {
-                ($h, $port) = ($1, $2);
-            } elsif ($resolved_host =~ /^([^:]+):(\d+)$/) {
-                ($h, $port) = ($1, 5900 + $2);
-            } else {
-                ($h, $port) = ($resolved_host, 5900);
+    my $o = eval { parse_leading(\@ARGV, $SELF) };
+    if (!$o) { print STDERR $@; exit 2 }
+    if ($o->{help}) { print usage(); exit 0 }
+    @NM_LOOKUP_OPTS = @{ delete $o->{lookup_opts} };
+    %OPT = %$o;
+
+    # --rescan drops any saved Cygwin-launcher entry for this link before we
+    # proceed, so the next pass re-probes.
+    if ($OPT{rescan}) {
+        config_clear_link($SELF);
+        print STDERR "$SELF: cleared saved launcher (will re-probe)\n";
+    }
+
+    # --x11vnc: SSH to host, start x11vnc on :display, tunnel back, connect viewer.
+    if ($OPT{x11vnc}) {
+        _x11vnc_connect(@ARGV);
+        exit 0;
+    }
+
+    my @new_argv = @ARGV;       # mutated in place by the rewriters
+    my $resolved_host;          # set by vnc rewriter for cygwin override
+    my $found;
+    if ($spec->{layout} eq 'vnc') {
+        $resolved_host = rewrite_vnc(\@new_argv, $spec);
+        $found = defined $resolved_host;
+    } else {
+        $found = rewrite_args($SELF, \@new_argv);
+    }
+
+    # --list: the lookups above printed their tables; launch nothing.
+    if ($OPT{list}) {
+        print STDERR "$SELF: no host in the arguments; nothing to list\n" unless $found;
+        exit($found ? 0 : 2);
+    }
+
+    # Cygwin override: if the link has cygwin_candidates and we're on
+    # Cygwin, swap the exec target for whatever's saved (or freshly
+    # probed) in ~/.net-run-app.conf. The saved cmd template is
+    # tokenised here; %HOST% expands to the rewritten destination
+    # (already-resolved IP + any :display/::port tail).
+    if (is_cygwin() && $spec->{cygwin_candidates} && defined $resolved_host) {
+        my $tmpl = config_get_cmd($SELF)
+                // probe_and_save_cygwin($SELF, $spec->{cygwin_candidates});
+        if (defined $tmpl) {
+            (my $expanded = $tmpl) =~ s/\Q%HOST%\E/$resolved_host/g;
+            my @cmd = split_cmd($expanded);
+            if (@cmd) {
+                exec { $cmd[0] } @cmd;
+                die "exec $cmd[0]: $!\n";
             }
-            exec $remmina, '-c', "vnc://$h:$port";
-            die "exec $remmina: $!\n";
         }
     }
-}
 
-exec $spec->{cmd}, @new_argv;
-die "exec $spec->{cmd}: $!\n";
+    # Viewer backend selection for VNC connections.
+    #
+    # NET_VNC_VIEWER lets the caller force a specific viewer:
+    #   - unset / "auto" : prefer remmina if installed, else vncviewer (legacy)
+    #   - "remmina"      : force the remmina URI handoff
+    #   - any other name : exec that viewer with vncviewer-style host::port argv
+    #
+    # Why this matters: remmina's `-c` handoff returns immediately (it hands
+    # the connection to the background remmina service rather than blocking).
+    # Callers that tunnel via `ssh -L ... -N & viewer; kill $ssh` therefore
+    # tear the tunnel down the instant remmina detaches, so the connection
+    # dies.  Forcing a *blocking* viewer (vncviewer/xtigervnc/...) keeps the
+    # tunnel up for the life of the viewer window.
+    if ($spec->{layout} eq 'vnc' && !is_cygwin() && defined $resolved_host) {
+        my $viewer = $ENV{NET_VNC_VIEWER};
+        $viewer = undef if defined $viewer && (!length $viewer || $viewer eq 'auto');
 
-# ---- ssh-style rewriter ---------------------------------------------
-#
-# Walk argv. The first token that isn't a flag (or a flag's argument)
-# is the destination — rewrite it. $allow_path lets the host token
-# carry a trailing :path (sftp form).
-
-sub rewrite_ssh_like {
-    my ($argv, $spec, $allow_path) = @_;
-    my $arg_flags = $spec->{arg_flags};
-    my $i = 0;
-    while ($i < @$argv) {
-        my $a = $argv->[$i];
-        # Attached arg form: -iFILE, -pPORT.
-        if ($a =~ /^-[A-Za-z].+$/) { $i++; next }
-        # Detached arg form: -i FILE.
-        if ($arg_flags->{$a}) { $i += 2; next }
-        # Standalone flag.
-        if ($a =~ /^-/) { $i++; next }
-        # First positional — the destination. Rewrite and stop.
-        $argv->[$i] = rewrite_host_token($a, $allow_path);
-        return;
-    }
-}
-
-# ---- rsync-style rewriter -------------------------------------------
-#
-# Walk argv. Every positional that looks like [user@]host:path gets
-# its host part rewritten. Multiple are possible (src + dst).
-
-sub rewrite_rsync_like {
-    my ($argv, $spec) = @_;
-    my $arg_flags = $spec->{arg_flags};
-    my $i = 0;
-    while ($i < @$argv) {
-        my $a = $argv->[$i];
-        if ($a eq '--')            { $i++; last }       # end-of-flags marker
-        if ($a =~ /^-[A-Za-z].+$/) { $i++; next }       # -avP / --info=...
-        if ($arg_flags->{$a})      { $i += 2; next }
-        if ($a =~ /^-/)            { $i++; next }
-        # Positional. Rewrite if it's host:path form (skip plain
-        # local paths like "/tmp/foo" or "./bar").
-        if ($a =~ /:/ && $a !~ m{^/} && $a !~ m{^\./} && $a !~ m{^\.\./}) {
-            $argv->[$i] = rewrite_host_token($a, 1);
+        # Explicit non-remmina viewer: exec it directly with the already-
+        # rewritten vncviewer-style argv (host::port / host:display).
+        if (defined $viewer && $viewer ne 'remmina') {
+            my $bin = _find_exe($viewer) // $viewer;
+            exec { $bin } $bin, @new_argv;
+            die "exec $bin: $!\n";
         }
-        $i++;
+
+        # Remmina (forced via "remmina", or auto-detected when not forced):
+        # convert the host:display / host::port syntax to a remmina URI. Not
+        # with -via: the URI cannot carry it, so remmina would connect straight
+        # to an address that was chosen unprobed BECAUSE the path goes through
+        # the gateway — vncviewer, which does the -via tunnel itself, gets it.
+        if (defined $VNC_VIA && (!defined $viewer || $viewer eq 'remmina')) {
+            print STDERR "$SELF: -via $VNC_VIA: remmina cannot tunnel through a gateway; "
+                       . "using $spec->{cmd}\n" if defined $viewer;
+        } elsif (!defined $viewer || $viewer eq 'remmina') {
+            my $remmina = _find_exe('remmina');
+            if (defined $remmina) {
+                my ($h, $port) = remmina_target($resolved_host);
+                exec $remmina, '-c', "vnc://$h:$port";
+                die "exec $remmina: $!\n";
+            }
+        }
     }
+
+    exec $spec->{cmd}, @new_argv;
+    die "exec $spec->{cmd}: $!\n";
 }
 
-# ---- vnc-style rewriter ---------------------------------------------
+# ---- leading options -----------------------------------------------
 #
-# vncviewer takes [options] HOST[:DISPLAY|::PORT]. Find the first
-# positional and rewrite its host part.
+# Consumed from the FRONT of argv only, and only by exact name: the first
+# token that isn't one of ours (the host, or an app option such as rsync
+# --ipv4, vncviewer -Param, ssh -v, or a '--') ends the scan, and it and
+# everything after it reach the app untouched. Returns a hashref of what
+# was seen (lookup_opts => [--server/--listen pairs], list, ip, no_probe,
+# probe_ms, rescan, x11vnc, help); dies with a message on a bad value.
 
-sub rewrite_vnc {
-    my ($argv, $spec) = @_;
-    my $i = 0;
+sub parse_leading {
+    my ($argv, $self) = @_;
+    my %o = (lookup_opts => []);
+    while (@$argv && $argv->[0] =~ /^--([a-z0-9-]+)(?:=(.*))?\z/s
+                  && exists $LEADING{$1}) {
+        my ($name, $val) = ($1, $2);
+        last if $name eq 'x11vnc' && $self ne 'net-vnc';   # not ours to take
+        shift @$argv;
+        if ($LEADING{$name}) {
+            if (!defined $val) {
+                die "$self: --$name needs a value\n" unless @$argv;
+                $val = shift @$argv;
+            }
+        } elsif (defined $val) {
+            die "$self: --$name takes no value\n";
+        }
+        if ($name eq 'server' || $name eq 'listen') {
+            push @{ $o{lookup_opts} }, "--$name", $val;
+        } elsif ($name eq 'ip') {
+            die "$self: --ip needs a numeric address, got '$val'\n"
+                unless _is_ip_literal($val);
+            $o{ip} = $val;
+        } elsif ($name eq 'probe-ms') {
+            die "$self: --probe-ms needs a positive number of milliseconds\n"
+                unless $val =~ /^\d+\z/ && $val > 0;
+            $o{probe_ms} = $val + 0;
+        } elsif ($name eq 'via') {
+            my @j = grep { length } split /[\s,]+/, $val;
+            die "$self: --via needs a host name\n" unless @j;
+            for (@j) {
+                die "$self: --via: '$_' is not a host name ([user\@]host)\n" unless $_ =~ $JUMP_RX;
+            }
+            push @{ $o{via} }, @j;
+        } else {
+            (my $k = $name) =~ tr/-/_/;
+            $o{$k} = 1;
+        }
+    }
+    die "$self: --via and --no-via contradict each other\n" if $o{via} && $o{no_via};
+    return \%o;
+}
+
+# ---- argv scanning --------------------------------------------------
+#
+# One option token at $argv->[$i], read the way getopt(3) reads it: short
+# letters bundle, and an argument-taking letter takes the rest of the token
+# or else the next one ("-vp2222" and "-vp 2222" are -v plus -p 2222). A long
+# option takes a separate value only when $flags lists it ("--rsh CMD");
+# "--opt=value" always carries its own. Returns the number of tokens used
+# and the [flag, value] pairs seen (value undef for a plain flag).
+
+sub _opt_token {
+    my ($argv, $i, $flags) = @_;
+    my $a = $argv->[$i];
+    return (1, []) if $a eq '-';
+    if ($a =~ /^--/) {
+        return (1, [ [ $1, $2 ] ]) if $a =~ /^(--[^=]+)=(.*)\z/s;
+        return (2, [ [ $a, $argv->[$i + 1] ] ]) if $flags->{$a} && $i + 1 < @$argv;
+        return (1, [ [ $a, undef ] ]);
+    }
+    my @pairs;
+    my @c = split //, substr($a, 1);
+    while (@c) {
+        my $f = '-' . shift @c;
+        if ($flags->{$f}) {
+            return (1, [ @pairs, [ $f, join('', @c) ] ]) if @c;
+            return (2, [ @pairs, [ $f, $argv->[$i + 1] ] ]) if $i + 1 < @$argv;
+            return (1, [ @pairs, [ $f, undef ] ]);
+        }
+        push @pairs, [ $f, undef ];
+    }
+    return (1, \@pairs);
+}
+
+# Walk $link's argv: returns { hosts => [indices of host tokens], opts =>
+# [[flag, value, end], ...] } (end: the index just past the option's last
+# token, where an option meant to override it can go). ssh/mosh/sftp: the
+# first positional is the destination (ssh also reads options again right
+# after it, up to the command). scp/rsync: every [user@]host:path
+# positional, wherever it is.
+
+sub scan_args {
+    my ($link, $argv) = @_;
+    my $spec   = $SPEC{$link};
+    my $flags  = $spec->{arg_flags};
+    my $layout = $spec->{layout};
+    my (@hosts, @opts);
+    my ($i, $operands_only) = (0, 0);
     while ($i < @$argv) {
         my $a = $argv->[$i];
-        if ($a =~ /^-/) { $i++; next }
-        if ($a =~ /^([^:\s]+)(::?\d+)?$/) {
-            my ($h, $tail) = ($1, $2 // '');
-            return "$h$tail" if $h =~ /^\d+\.\d+\.\d+\.\d+\z/;
-            my $ip = lookup_host($h);
-            my $rewritten = defined $ip ? "$ip$tail" : $a;
-            $argv->[$i] = $rewritten;
-            return $rewritten;
+        if (!$operands_only && $a eq '--') { $operands_only = 1; $i++; next }
+        if (!$operands_only && $a =~ /^-/) {
+            my ($n, $pairs) = _opt_token($argv, $i, $flags);
+            push @opts, map { [ @$_, $i + $n ] } @$pairs;   # + where the option ends
+            $i += $n;
+            next;
         }
-        $i++;
+        if ($layout eq 'rsync') {
+            # Rewrite only host:path forms, not plain local paths like
+            # "/tmp/foo" or "./bar".
+            push @hosts, $i if $a =~ /:/ && $a !~ m{^\.{0,2}/};
+            $i++;
+            next;
+        }
+        push @hosts, $i;
+        if ($link eq 'net-ssh') {
+            for ($i++; $i < @$argv && $argv->[$i] =~ /^-/ && $argv->[$i] ne '--'; ) {
+                my ($n, $pairs) = _opt_token($argv, $i, $flags);
+                push @opts, map { [ @$_, $i + $n ] } @$pairs;   # + where the option ends
+                $i += $n;
+            }
+        }
+        last;
+    }
+    return { hosts => \@hosts, opts => \@opts };
+}
+
+# The value of the first (or 'last') of @flags among the [flag, value] pairs.
+# ssh keeps the first value it is given; rsync the last.
+sub _opt_value {
+    my ($opts, $which, @flags) = @_;
+    my %want = map { $_ => 1 } @flags;
+    my @v = map { $_->[1] } grep { $want{ $_->[0] } && defined $_->[1] } @$opts;
+    return $which eq 'last' ? $v[-1] : $v[0];
+}
+
+# An explicit port among ssh-style option pairs: $pflag N (-p for ssh, -P for
+# scp/sftp) or -o Port=N / -o "Port N".
+sub _ssh_port_opts {
+    my ($pairs, $pflag) = @_;
+    for my $p (@$pairs) {
+        my ($f, $v) = @$p;
+        next unless defined $v;
+        return $v + 0 if $f eq $pflag && $v =~ /^\d+\z/;
+        return $1 + 0 if $f eq '-o' && $v =~ /^\s*port\s*(?:=\s*|\s+)(\d+)\s*\z/i;
     }
     return undef;
 }
 
+# Option pairs of an ssh command line held in one string (rsync -e, mosh
+# --ssh): "ssh -p 2222 -o Foo=bar" -> ([-p, 2222], [-o, Foo=bar]).
+sub _ssh_cmd_pairs {
+    my ($cmd) = @_;
+    my @w = shellwords($cmd // '');
+    shift @w;                                   # the program itself
+    my @pairs;
+    for (my $i = 0; $i < @w && $w[$i] =~ /^-/; ) {
+        my ($n, $p) = _opt_token(\@w, $i, \%SSH_ARG_FLAGS);
+        push @pairs, @$p;
+        $i += $n;
+    }
+    return @pairs;
+}
+
+# The remote-shell command rsync will use for host:path, or undef for its
+# default. For mosh, the --ssh command (Getopt::Long: the last one given).
+sub _rsh_cmd {
+    my ($link, $opts) = @_;
+    return _opt_value($opts, 'last', '-e', '--rsh') // $ENV{RSYNC_RSH}
+        if $link eq 'net-rsync';
+    return _opt_value($opts, 'last', '--ssh') if $link eq 'net-mosh';
+    return undef;
+}
+
+# The ssh option pairs a command line hands ssh itself: the app's own options
+# for ssh/sftp/scp, the -e / --ssh command's for rsync and mosh.
+sub _ssh_side_pairs {
+    my ($link, $opts) = @_;
+    return @$opts unless $link eq 'net-rsync' || $link eq 'net-mosh';
+    my $cmd = _rsh_cmd($link, $opts);
+    return defined $cmd ? _ssh_cmd_pairs($cmd) : ();
+}
+
+# vncviewer's destination tail -> TCP port: '::P' is the port itself; ':N' is
+# display N (5900+N) when N < 100, else the port (vncviewer's own rule);
+# nothing is display 0.
+sub vnc_port {
+    my ($tail) = @_;
+    $tail //= '';
+    return $1 + 0 if $tail =~ /^::(\d+)\z/;
+    return ($1 < 100 ? 5900 + $1 : $1 + 0) if $tail =~ /^:(\d+)\z/;
+    return 5900;
+}
+
+# host[:N|::P] (vncviewer syntax) -> (host, TCP port) for a vnc:// URI.
+sub remmina_target {
+    my ($dest) = @_;
+    my ($h, $tail) = $dest =~ /^(\[[^\]]*\]|[^:]+)(.*)\z/s ? ($1, $2) : ($dest, '');
+    return ($h, vnc_port($tail));
+}
+
+# The TCP port $link will connect to for one host token. $opts are the
+# [flag, value] pairs from scan_args; $tail is what followed the host in the
+# token (':N' / '::P' for vnc, ':path' / '::module' for scp and rsync); $sshg
+# is `ssh -G`'s view of the host ({} when none applies).
+sub service_port {
+    my ($link, $opts, $tail, $sshg) = @_;
+    $tail //= '';
+    my $ssh_port = ($sshg && $sshg->{port} && $sshg->{port} =~ /^\d+\z/) ? $sshg->{port} + 0 : 22;
+    return vnc_port($tail) if $link eq 'net-vnc';
+    if ($link eq 'net-rsync') {
+        # host::module is rsync's own daemon unless -e/--rsh asks for it over
+        # a remote shell (RSYNC_RSH alone does not, per rsync(1)).
+        if ($tail =~ /^::/ && !defined _opt_value($opts, 'last', '-e', '--rsh')) {
+            my $p = _opt_value($opts, 'last', '--port');
+            return (defined $p && $p =~ /^\d+\z/) ? $p + 0 : 873;
+        }
+    }
+    if ($link eq 'net-rsync' || $link eq 'net-mosh') {
+        my $cmd = _rsh_cmd($link, $opts);
+        my $p = defined $cmd ? _ssh_port_opts([ _ssh_cmd_pairs($cmd) ], '-p') : undef;
+        return $p // $ssh_port;
+    }
+    return _ssh_port_opts($opts, $link eq 'net-ssh' ? '-p' : '-P') // $ssh_port;
+}
+
+# The options worth handing `ssh -G` so it reports what this command line
+# would really do: config file, -o settings, jump host (and for ssh itself
+# -p and -l). For rsync and mosh they come out of the -e / --ssh command;
+# their own options mean nothing to ssh.
+sub ssh_g_args {
+    my ($link, $opts) = @_;
+    my @pairs = @$opts;
+    my $is_ssh = $link eq 'net-ssh';
+    if ($link eq 'net-rsync' || $link eq 'net-mosh') {
+        my $cmd = _rsh_cmd($link, $opts);
+        return () unless defined $cmd;
+        @pairs  = _ssh_cmd_pairs($cmd);
+        $is_ssh = 1;
+    }
+    my @g;
+    for my $p (@pairs) {
+        my ($f, $v) = @$p;
+        next unless defined $v;
+        push @g, $f, $v if $f eq '-F' || $f eq '-o' || $f eq '-J'
+                        || ($is_ssh && ($f eq '-p' || $f eq '-l'));
+    }
+    return @g;
+}
+
+# `ssh -G [opts] HOST` for each of @$hosts, cached per (host, opts): keys
+# lower-cased (port, user, proxyjump, proxycommand, hostname, ...); empty when
+# ssh is missing. Up to 16 run at once (each prints a few KB, well inside a
+# pipe, so starting them all before reading any cannot deadlock): a candidate
+# list costs about one ssh start, not one per address. One hashref per host,
+# in order. ssh -G only evaluates the config; it never connects.
+sub ssh_config_many {
+    my ($hosts, @args) = @_;
+    my @todo = do { my %s; grep { !$SSH_G{ join "\0", $_, @args } && !$s{$_}++ } @$hosts };
+    while (my @batch = splice @todo, 0, 16) {
+        my @run;
+        for my $h (@batch) {
+            my $pid = open my $fh, '-|';
+            if (defined $pid && $pid == 0) {
+                open STDIN,  '<', '/dev/null';
+                open STDERR, '>', '/dev/null';
+                exec('ssh', '-G', @args, $h) or POSIX::_exit(127);
+            }
+            push @run, [ $h, $pid ? $fh : undef ];
+        }
+        for my $r (@run) {
+            my ($h, $fh) = @$r;
+            my %c;
+            if ($fh) {
+                while (my $line = <$fh>) {
+                    $line =~ s/[\r\n]+\z//;
+                    $c{ lc $1 } //= $2 if $line =~ /^(\S+)\s+(.*)\z/s;
+                }
+                close $fh;
+            }
+            $SSH_G{ join "\0", $h, @args } = \%c;
+        }
+    }
+    return map { $SSH_G{ join "\0", $_, @args } } @$hosts;
+}
+
+sub ssh_config { my ($host, @args) = @_; return (ssh_config_many([ $host ], @args))[0] }
+
+# "ProxyJump nas3" / "ProxyCommand ..." when ssh would not connect directly.
+sub ssh_proxy {
+    my ($g) = @_;
+    for my $k ([ proxyjump => 'ProxyJump' ], [ proxycommand => 'ProxyCommand' ]) {
+        my $v = $g->{ $k->[0] };
+        return "$k->[1] $v" if defined $v && length $v && lc $v ne 'none';
+    }
+    return undef;
+}
+
+# A proxy the command line itself asks for (-J, -o ProxyJump=/ProxyCommand=,
+# also inside rsync's -e / mosh's --ssh): it applies to every candidate
+# address, so a probe from here says nothing about any of them.
+sub _explicit_proxy {
+    my ($link, $opts, $sshg) = @_;
+    my $given = grep { $_->[0] eq '-J'
+                    || ($_->[0] eq '-o' && ($_->[1] // '') =~ /^\s*proxy(?:jump|command)\b/i) }
+                _ssh_side_pairs($link, $opts);
+    return $given ? ssh_proxy($sshg) : undef;
+}
+
+# What the alias's Host block sets that decides WHERE the connection goes —
+# Port, ProxyJump, ProxyCommand — and that the command line does not already
+# say: once the token is a numeric IP that block no longer matches, so these
+# have to travel with the command (User travels in the token). [key, value]
+# pairs. mosh carries only Port: it hands its ssh "-o ProxyCommand=mosh
+# --fake-proxy ..." to learn the server's address, a command-line option
+# beats a config ProxyJump, and a carried proxy ahead of mosh's would break
+# that — so mosh's ssh always connects directly, and is probed that way.
+sub carry_wanted {
+    my ($link, $opts, $sshg) = @_;
+    my @pairs = _ssh_side_pairs($link, $opts);
+    my $pflag = ($link eq 'net-sftp' || $link eq 'net-scp') ? '-P' : '-p';
+    my @c;
+    push @c, [ Port => $sshg->{port} + 0 ]
+        if $sshg->{port} && $sshg->{port} =~ /^\d+\z/ && $sshg->{port} != 22
+        && !defined _ssh_port_opts(\@pairs, $pflag);
+    return @c if $link eq 'net-mosh' || defined _explicit_proxy($link, $opts, $sshg);
+    if (defined(my $p = ssh_proxy($sshg))) {
+        my ($k, $v) = split ' ', $p, 2;
+        push @c, [ $k => $v ];
+    }
+    return @c;
+}
+
+# The carried settings as ssh options.
+sub _carry_o { return map { ('-o', "$_->[0]=$_->[1]") } @_ }
+
+# A carried proxy, as ssh_proxy() would name it.
+sub _carried_proxy {
+    my ($c) = grep { $_->[0] =~ /^Proxy/ } @_;
+    return $c ? "$c->[0] $c->[1]" : undef;
+}
+
+# One word of an rsync -e / mosh --ssh command: rsync splits that string on
+# spaces and honours single and double quotes (not backslashes). undef when
+# the word holds both kinds of quote.
+sub _rsh_quote {
+    my ($w) = @_;
+    return $w unless $w =~ /[\s'"]/;
+    return qq{"$w"} unless $w =~ /"/;
+    return qq{'$w'} unless $w =~ /'/;
+    return undef;
+}
+
+# Whether $link can hand carried settings to the ssh it starts at all, for
+# these host tokens: scp passes -o to every ssh it runs; rsync takes them in an
+# -e command — unless a host::module or rsync:// token is in the line without
+# -e (adding one would turn rsync's daemon protocol into daemon-over-ssh) or
+# the remote shell is not ssh; mosh in --ssh, likewise only for ssh.
+sub _can_carry {
+    my ($link, $opts, $toks) = @_;
+    return 1 unless $link eq 'net-rsync' || $link eq 'net-mosh';
+    return 0 if grep { $_->{daemon} || $_->{url} } @$toks;
+    my @w = shellwords(_rsh_cmd($link, $opts) // 'ssh');
+    return @w && basename($w[0]) =~ /^ssh(?:\.exe)?\z/i ? 1 : 0;
+}
+
+# Put the carried settings where $link's ssh will see them: in front, as -o
+# options, for ssh/sftp/scp; for rsync and mosh as a new --rsh= / --ssh=
+# command (the old one plus the options) right after the last one given, or
+# first — both apps take the last one.
+sub _apply_carry {
+    my ($link, $argv, $opts, $carry) = @_;
+    return unless @$carry;
+    if ($link ne 'net-rsync' && $link ne 'net-mosh') {
+        unshift @$argv, _carry_o(@$carry);
+        return;
+    }
+    my @flags = $link eq 'net-rsync' ? ('-e', '--rsh') : ('--ssh');
+    my ($last) = grep { my $f = $_->[0]; defined $_->[1] && grep { $_ eq $f } @flags } reverse @$opts;
+    my $cmd = _rsh_cmd($link, $opts) // 'ssh';
+    $cmd .= join '', map { ' -o ' . _rsh_quote("$_->[0]=$_->[1]") } @$carry;
+    splice @$argv, ($last ? $last->[2] : 0), 0,
+        ($link eq 'net-rsync' ? '--rsh' : '--ssh') . "=$cmd";
+}
+
+# Port and proxy per candidate address, the way the app will really connect to
+# it: `ssh -G` of the address itself with the command line's ssh options plus
+# whatever is carried. A Host block matching the address ("Host 192.168.223.*"
+# with ProxyJump nas3, or Port 2200) applies there even though it never
+# matched the alias. Returns ip => { port, proxy }.
+sub _ssh_paths {
+    my ($link, $opts, $path, $gargs, @ips) = @_;
+    my @g = ssh_config_many(\@ips, @$gargs);
+    return map {
+        my $g = $g[$_];
+        ( $ips[$_] => { port  => service_port($link, $opts, $path, $g),
+                        proxy => ($link eq 'net-mosh' ? undef : ssh_proxy($g)) } );
+    } 0 .. $#ips;
+}
+
+# ---- rewriters -------------------------------------------------------
+
+# ssh / mosh / sftp / scp / rsync: find the host token(s), resolve each, and
+# rewrite in place. Returns the number of host tokens found.
+#
+# The settings the alias's ssh config would have applied (carry_wanted) go
+# with the command — for scp and rsync once for the whole command line, since
+# every ssh they start gets the same options, so only when every remote token
+# wants the same (scp a:/x b:/y with different Host blocks carries nothing).
+# Each candidate address is then probed the way the app will really reach it
+# (_ssh_paths): with what is carried, through what is not.
+sub rewrite_args {
+    my ($link, $argv) = @_;
+    my $scan = scan_args($link, $argv);
+    my $opts = $scan->{opts};
+    my @toks = grep { defined } map { _host_token($link, $argv->[$_], $opts, $_) } @{ $scan->{hosts} };
+    my @ssh  = grep { $_->{ssh} } @toks;
+    my @carry;
+    if (@ssh && _can_carry($link, $opts, \@toks)) {
+        if (@ssh > 1) {
+            $_->{sshg} //= ssh_config($_->{host}, ssh_g_args($link, $opts)) for @ssh;
+        }
+        my @want = map { [ carry_wanted($link, $opts, $_->{sshg}) ] } @ssh;
+        my $key  = sub { join "\0", map { @$_ } @{ $_[0] } };
+        my $k0   = $key->($want[0]);
+        @carry = @{ $want[0] } unless grep { $key->($_) ne $k0 } @want;
+        @carry = () if ($link eq 'net-rsync' || $link eq 'net-mosh')
+                    && grep { !defined _rsh_quote("$_->[0]=$_->[1]") } @carry;
+    }
+    my $carry_ok = @ssh && _can_carry($link, $opts, \@toks) ? 1 : 0;
+    my $used = 0;
+    for my $t (@toks) {
+        $t->{carry_ok} = $carry_ok;
+        my $new = _resolve_token($link, $t, $opts, \@carry);
+        $t->{new} = $new;
+        next unless defined $new;
+        $argv->[ $t->{i} ] = $new;
+        $used++ if $t->{ssh};
+    }
+    # Through a jump host: every ssh the app starts gets the same options, so
+    # every remote token must go the same way (scp a:/x b:/y with only a
+    # behind the jump cannot be said in one command line).
+    my @hop = grep { $_->{hop} } @toks;
+    if (@hop) {
+        my %jump = map { (($_->{hop}{sock} // "plain $_->{hop}{spec}") => 1) } @hop;
+        # Direct: every other end over ssh, rewritten or not (an address,
+        # localhost, a name net-mgr does not know): the ProxyCommand would
+        # send it through the jump as well (localhost: would land there).
+        my @direct = grep { $_->{ssh} && !$_->{hop} } @toks;
+        if (keys(%jump) > 1 || @direct) {
+            print STDERR "$SELF: " . join(', ', map { $_->{host} } @hop) . " can only be reached through "
+                       . join(', ', map { $_->{hop}{name} } @hop) . ", "
+                       . (@direct ? join(', ', map { $_->{host} } @direct) . ' directly' : 'through different jump hosts')
+                       . "; $SPEC{$link}{cmd} gives every connection the same ssh options: copy in two steps\n";
+            exit 255;
+        }
+        my $pc = _hop_proxycommand($hop[0]{hop});
+        @carry = ((grep { $_->[0] !~ /^Proxy/i } @carry), [ ProxyCommand => $pc ]);
+        if (($link eq 'net-rsync' || $link eq 'net-mosh') && !defined _rsh_quote("ProxyCommand=$pc")) {
+            print STDERR "$SELF: cannot quote the jump host's ProxyCommand for rsync's -e: $pc\n";
+            exit 255;
+        }
+        $used ||= 1;    # also for a token left as typed (--via to a name or address)
+    }
+    _apply_carry($link, $argv, $opts, \@carry) if $used;
+    return scalar @{ $scan->{hosts} };
+}
+
+# vncviewer takes [parameters] [host][:display|::port], and the LAST positional
+# is the server (TigerVNC overwrites its server name with every one it sees),
+# so the destination is taken from the end. A token right after a -Param that
+# is in neither parameter list may be that parameter's value, so it is used
+# only when nothing else qualifies (preferring one with a :N / ::P tail):
+# `-FullScreenMode All lenny:2` and `lenny:2 -FullScreenMode All` both resolve
+# lenny, where the first host-shaped token used to win and 'All' was looked
+# up. Rewrites the host part in place; returns the rewritten destination (for
+# the Cygwin/remmina launchers), or undef when there is none. Sets $VNC_VIA.
+sub rewrite_vnc {
+    my ($argv, $spec) = @_;
+    $VNC_VIA = undef;
+    my ($host_rx, $v6_rx) = (qr{^([^:\s/\[\]]+)(::?\d+)?\z}, qr/^\[[^\]]*\](?:::?\d+)?\z/);
+    my (@pos, $after_unknown);
+    my $i = 0;
+    while ($i < @$argv) {
+        my $a = $argv->[$i];
+        if ($a =~ /^--?([A-Za-z][\w-]*)(=.*)?\z/s) {
+            my ($p, $eq) = (lc $1, $2);
+            my $val = defined $eq ? substr($eq, 1) : undef;
+            $after_unknown = 0;
+            if (!defined $eq) {
+                if ($VNC_ARG_PARAMS{$p}) {
+                    $val = $argv->[++$i] if $i + 1 < @$argv;
+                } elsif ($VNC_BOOL_PARAMS{$p}) {
+                    $i++ if $i + 1 < @$argv && $argv->[$i + 1] =~ /^(?:0|1|true|false|yes|no|on|off)\z/i;
+                } else {
+                    $after_unknown = 1;
+                }
+            }
+            $VNC_VIA = $val if $p eq 'via' && defined $val;
+            $i++;
+            next;
+        }
+        if ($a =~ /^([A-Za-z]\w*)=(.*)\z/s) {          # TigerVNC Param=value
+            $VNC_VIA = $2 if lc $1 eq 'via';
+            $after_unknown = 0;
+            $i++;
+            next;
+        }
+        if ($a !~ /^-/ && ($a =~ $v6_rx || $a =~ $host_rx)) {
+            push @pos, { i => $i, maybe_value => $after_unknown ? 1 : 0, tail => ($a =~ /:\d+\z/ ? 1 : 0) };
+        }
+        $after_unknown = 0;
+        $i++;
+    }
+    my ($dest) = ((reverse grep { !$_->{maybe_value} } @pos),
+                  (reverse grep { $_->{tail} } @pos), (reverse @pos));
+    return undef unless $dest;
+    my $a = $argv->[ $dest->{i} ];
+    return $a if $a =~ $v6_rx && !$OPT{via};            # [v6 literal]
+    my ($h, $tail) = $a =~ /^\[([^\]]*)\](::?\d+)?\z/ ? ($1, $2) : $a =~ $host_rx;
+    $tail //= '';
+    my $port = vnc_port($tail);
+    # A viewer cannot take a ProxyCommand: through a jump host it gets a local
+    # port the jump's master forwards (vncviewer's own -via is its business).
+    my %hop = (hop => 'vnc', (defined $VNC_VIA ? (cli_proxy => "-via $VNC_VIA") : ()));
+    my $ip;
+    if (_no_lookup($h)) {
+        return "$h$tail" unless $OPT{via};
+        lookup_host($h, port => $port, literal => 1, %hop);
+    } else {
+        $ip = lookup_host($h, port => $port, proxy => (defined $VNC_VIA ? "-via $VNC_VIA" : undef), %hop);
+    }
+    if (my $hop = $HOP) {
+        my $lp = _hop_forward($hop, $hop->{ip} // $h, $port);
+        if (!defined $lp) {
+            print STDERR "$SELF: $h: no local forward through $hop->{name}: "
+                       . ($hop->{forward_err} || 'ssh -O forward failed') . "\n";
+            _jump_close($hop);
+            exit 255;
+        }
+        my $rewritten = "127.0.0.1::$lp";
+        $argv->[ $dest->{i} ] = $rewritten;
+        return $rewritten;
+    }
+    my $rewritten = defined $ip ? _bracket($ip) . $tail : $a;
+    $argv->[ $dest->{i} ] = $rewritten;
+    return $rewritten;
+}
+
 # ---- shared host-token machinery -----------------------------------
 
-sub rewrite_host_token {
-    my ($token, $allow_path) = @_;
-    my ($user, $host, $path) = ('', '', '');
-    if ($allow_path) {
-        if ($token =~ /^(?:([^@]+)\@)?([^:@\s]+)(:.*)?$/) {
-            ($user, $host, $path) = ($1 // '', $2, $3 // '');
-        } else {
-            return $token;
-        }
+# One host token of $link's argv, parsed: { i, token, user, host, path, and
+# url (an rsync:// URL), daemon (rsync's host::module without -e: no ssh at
+# all, and the user@ is the module's), literal (an address, localhost or a
+# [v6] form: never looked up), ssh (reached over ssh), sshg (`ssh -G HOST`,
+# for a looked-up ssh token) }, or undef for a token that is no destination.
+sub _host_token {
+    my ($link, $token, $opts, $i) = @_;
+    return { i => $i, token => $token, url => 1 }
+        if $link eq 'net-rsync' && $token =~ m{^rsync://}i;
+    my ($user, $host, $path);
+    if ($SPEC{$link}{layout} ne 'ssh') {
+        ($user, $host, $path) = $token =~ /^(?:([^@]+)\@)?([^:@\s]+)(:.*)?$/s or return undef;
     } else {
-        if ($token =~ /^(?:([^@]+)\@)?([^:@\s]+)$/) {
-            ($user, $host) = ($1 // '', $2);
-        } else {
-            return $token;
-        }
+        ($user, $host) = $token =~ /^(?:([^@]+)\@)?([^:@\s]+)$/ or return undef;
     }
-    return $token if $host =~ /^\d+\.\d+\.\d+\.\d+\z/;
-    my $ip = lookup_host($host);
-    return $token unless defined $ip;
-    if (!length $user) {
-        # No user@ supplied. Take one from ssh_config so an alias's
-        # User= directive still wins after we rewrite the host to a
-        # numeric IP.
-        if (open my $fh, '-|', 'ssh', '-G', $host) {
-            while (my $line = <$fh>) {
-                chomp $line;
-                if ($line =~ /^user\s+(\S+)$/) { $user = "$1\@"; last }
-            }
-            close $fh;
-        }
-    } else {
-        $user .= '@';
-    }
-    return "$user$ip$path";
+    my %t = (i => $i, token => $token, user => $user // '', host => $host, path => $path // '');
+    $t{daemon}  = ($link eq 'net-rsync' && $t{path} =~ /^::/
+                   && !defined _opt_value($opts, 'last', '-e', '--rsh')) ? 1 : 0;
+    $t{ssh}     = $t{daemon} ? 0 : 1;
+    $t{literal} = (_no_lookup($host) || $host =~ /^\[/) ? 1 : 0;
+    $t{sshg}    = ssh_config($host, ssh_g_args($link, $opts)) if $t{ssh} && !$t{literal};
+    return \%t;
 }
+
+# The ssh options a jump host is reached with too: the command line's -F.
+sub _jump_args {
+    my ($link, $opts) = @_;
+    my @g = ssh_g_args($link, $opts);
+    my @f;
+    for (my $i = 0; $i < @g; $i += 2) { push @f, @g[$i, $i + 1] if $g[$i] eq '-F' }
+    return @f;
+}
+
+# How $link can go through a jump host for token $t: (hop => ..., jump_args,
+# cli_proxy) or (no_hop => why).
+sub _hop_opts {
+    my ($link, $t, $opts) = @_;
+    return (no_hop => $NO_HOP_DAEMON) if $t->{daemon} || $t->{url};
+    return (no_hop => $NO_HOP_MOSH)   if $link eq 'net-mosh';
+    return (no_hop => "the remote shell is not ssh, so it cannot go through a jump host")
+        unless $t->{carry_ok} // _can_carry($link, $opts, [ $t ]);
+    my $cli = grep { $_->[0] eq '-J'
+                  || ($_->[0] eq '-o' && ($_->[1] // '') =~ /^\s*proxy(?:jump|command)\b/i) }
+              _ssh_side_pairs($link, $opts);
+    return (hop => 'ssh', jump_args => [ _jump_args($link, $opts) ],
+            ($cli ? (cli_proxy => 'proxy option (-J / ProxyJump / ProxyCommand)') : ()));
+}
+
+# The rewritten token, or undef to leave it as typed. Sets $t->{hop} when
+# the token is reached through a jump host.
+sub _resolve_token {
+    my ($link, $t, $opts, $carry) = @_;
+    return _rewrite_rsync_url($t->{token}, $opts) if $t->{url};
+    my ($host, $path, $user) = @$t{qw(host path user)};
+    my %hop = _hop_opts($link, $t, $opts);
+    if ($t->{literal}) {
+        return undef unless $OPT{via};
+        lookup_host($host, port => service_port($link, $opts, $path,
+                                                $t->{ssh} ? ssh_config($host, ssh_g_args($link, $opts)) : {}),
+                    literal => 1, %hop);
+        $t->{hop} = $HOP;
+        return undef;
+    }
+    my $ip;
+    if ($t->{daemon}) {
+        $ip = lookup_host($host, port => service_port($link, $opts, $path, {}), %hop);
+    } else {
+        my $sshg  = $t->{sshg};
+        my @gargs = (ssh_g_args($link, $opts), _carry_o(@$carry));
+        # Through a proxy for every address (one carried, or on the command
+        # line): rank 1, unprobed. Otherwise each address on its own terms.
+        my $all = _carried_proxy(@$carry) // _explicit_proxy($link, $opts, $sshg);
+        $ip = lookup_host($host, port  => service_port($link, $opts, $path, $sshg),
+                                 proxy => $all,
+                                 paths => sub { _ssh_paths($link, $opts, $path, \@gargs, @_) },
+                                 %hop);
+        $t->{hop} = $HOP;
+        # No user@ supplied: take the alias's own (User= in ssh_config), so it
+        # still applies once the host is a numeric IP.
+        $user = $sshg->{user} // '' if defined $ip && !length $user;
+    }
+    return undef unless defined $ip;
+    $user .= '@' if length $user;
+    return $user . (length $path ? _bracket($ip) : $ip) . $path;
+}
+
+# rsync://[user@]host[:port]/module/... — the rsync daemon, on the URL's
+# port, else --port, else 873.
+sub _rewrite_rsync_url {
+    my ($token, $opts) = @_;
+    my ($scheme, $user, $host, $port, $rest) =
+        $token =~ m{^(rsync://)([^@/]+\@)?([^/:\[\]]+)(?::(\d+))?(/.*)?\z}is
+        or return $token;
+    return $token if _no_lookup($host);
+    my $p = $port // _opt_value($opts, 'last', '--port');
+    $p = 873 unless defined $p && $p =~ /^\d+\z/;
+    my $ip = lookup_host($host, port => $p + 0, no_hop => $NO_HOP_DAEMON);
+    return $token unless defined $ip;
+    return $scheme . ($user // '') . _bracket($ip)
+         . (defined $port ? ":$port" : '') . ($rest // '');
+}
+
+sub _is_ip_literal {
+    my ($s) = @_;
+    return 0 unless defined $s;
+    return 1 if $s =~ /^\d{1,3}(?:\.\d{1,3}){3}\z/;
+    return 1 if $s =~ /^[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f.]{0,15}){2,8}(?:%[\w.-]+)?\z/;
+    return 0;
+}
+
+# Hosts that never go to net-lookup: numeric addresses, and localhost (the
+# x11vnc tunnel's end). Under --list, says so.
+sub _no_lookup {
+    my ($h) = @_;
+    return 0 unless _is_ip_literal($h) || lc($h) eq 'localhost';
+    print STDERR "$SELF: $h: an address, nothing to look up\n" if $OPT{list};
+    return 1;
+}
+
+# An IPv6 address next to a :tail needs brackets.
+sub _bracket { return $_[0] =~ /:/ ? "[$_[0]]" : $_[0] }
 
 # ---- Cygwin helpers + saved-config layout ---------------------------
 #
 # Config file (~/.net-run-app.conf) is INI-style:
 #
+#   via = nas3                  # top level (or in a [default] section)
+#
 #   [net-vnc]
 #   cmd = cygstart -w "/cygdrive/c/Program Files/TigerVNC/vncviewer.exe" %HOST%
+#   via = gateway3, nas3        # this link's own jump hosts
 #
 # One section per link. The `cmd` value is the literal exec template;
-# %HOST% is substituted with the resolved destination at run time.
+# %HOST% is substituted with the resolved destination at run time. `via`
+# lists the jump hosts to try, in order, when nothing answers directly (see
+# _jump_specs); `via = none` turns the fallback off. A link's section beats
+# [default], which beats the top level. '#' starts a comment.
+
+# Every key of the config, per section ('_top' before any header):
+# { section => { key => value } }; the first value of a key in a section wins.
+sub config_read {
+    my $path = config_path();
+    my %c;
+    open my $fh, '<', $path or return \%c;
+    my $section = '_top';
+    while (my $line = <$fh>) {
+        $line =~ s/[\r\n]+\z//;
+        $line =~ s/\s*#.*//;
+        $line =~ s/^\s+//; $line =~ s/\s+$//;
+        next unless length $line;
+        if ($line =~ /^\[([^\]]+)\]$/) { $section = $1; next }
+        $c{$section}{ lc $1 } //= $2 if $line =~ /^([\w-]+)\s*=\s*(.*)$/;
+    }
+    close $fh;
+    return \%c;
+}
+
+# A key for $link: its own section, else [default], else the top level.
+sub config_value {
+    my ($link, $key) = @_;
+    my $c = config_read();
+    for my $sec ($link, 'default', '_top') {
+        return $c->{$sec}{$key} if defined $c->{$sec} && exists $c->{$sec}{$key};
+    }
+    return undef;
+}
 
 sub is_cygwin {
     return $^O =~ /^cygwin/i || -d '/cygdrive/c';
@@ -521,6 +1303,47 @@ sub split_cmd {
 # x11vnc's -scale, so the framebuffer is shrunk on the remote before it
 # crosses the tunnel (a 4K screen at 0.5 ships a quarter of the pixels).
 
+# The session runs over ssh, so the address is chosen the way ssh will reach
+# it: on the ssh port, through what the alias's Host block sets — which, as for
+# net-ssh, travels with the rewritten address (Port, ProxyJump, ProxyCommand
+# appended to the ssh options, the alias's User in the login) — and through any
+# Host block that matches the address itself. Returns (login, ssh options).
+sub x11vnc_login {
+    my ($user_at, $host, @ssh_extra) = @_;
+    my @opts;
+    for (my $i = 0; $i < @ssh_extra && $ssh_extra[$i] =~ /^-/; ) {
+        my ($n, $p) = _opt_token(\@ssh_extra, $i, \%SSH_ARG_FLAGS);
+        push @opts, @$p;
+        $i += $n;
+    }
+    my %hop = _hop_opts('net-ssh', { ssh => 1, carry_ok => 1 }, \@opts);
+    # Through a jump host the session and its tunnel both take its ProxyCommand.
+    my $through = sub {
+        my ($hop, @carry) = @_;
+        return @carry unless $hop;
+        return ((grep { $_->[0] !~ /^Proxy/i } @carry), [ ProxyCommand => _hop_proxycommand($hop) ]);
+    };
+    if (_no_lookup($host)) {
+        return (length $user_at ? "$user_at$host" : $host, @ssh_extra) unless $OPT{via};
+        lookup_host($host, port => service_port('net-ssh', \@opts, '', ssh_config($host, ssh_g_args('net-ssh', \@opts))),
+                    literal => 1, %hop);
+        return (length $user_at ? "$user_at$host" : $host, @ssh_extra, _carry_o($through->($HOP)));
+    }
+    my $sshg  = ssh_config($host, ssh_g_args('net-ssh', \@opts));
+    my @carry = carry_wanted('net-ssh', \@opts, $sshg);
+    my @gargs = (ssh_g_args('net-ssh', \@opts), _carry_o(@carry));
+    my $ip = lookup_host($host, port  => service_port('net-ssh', \@opts, '', $sshg),
+                                proxy => _carried_proxy(@carry) // _explicit_proxy('net-ssh', \@opts, $sshg),
+                                paths => sub { _ssh_paths('net-ssh', \@opts, '', \@gargs, @_) },
+                                %hop);
+    my $hop = $HOP;
+    return (length $user_at ? "$user_at$host" : $host, @ssh_extra, _carry_o($through->($hop, @carry)))
+        if $hop && !defined $ip;
+    return (length $user_at ? "$user_at$host" : $host, @ssh_extra) unless defined $ip;
+    $user_at = "$sshg->{user}\@" if !length $user_at && length($sshg->{user} // '');
+    return ($user_at . $ip, @ssh_extra, _carry_o($through->($hop, @carry)));
+}
+
 sub _x11vnc_connect {
     my @args = @_;
     my $scale;
@@ -534,9 +1357,9 @@ sub _x11vnc_connect {
     my ($user_at, $host, $disp_n) = $dest =~ /^((?:[^\@]+\@)?)([^:]+):(\d+)$/
         or die "net-vnc --x11vnc: bad destination '$dest' "
              . "(expected [user\@]host:display)\n";
-    my $ip = ($host =~ /^\d+\.\d+\.\d+\.\d+$/) ? $host : lookup_host($host);
-    my $ssh_host = defined $ip ? $ip : $host;
-    my $login = length $user_at ? "$user_at$ssh_host" : $ssh_host;
+    my $login;
+    ($login, @ssh_extra) = x11vnc_login($user_at, $host, @ssh_extra);
+    exit 0 if $OPT{list};
 
     require IO::Socket::INET;
     # Kill any x11vnc already running on the host before starting ours.
@@ -629,21 +1452,1013 @@ sub _find_exe {
     return undef;
 }
 
+# Run @cmd (no shell) with stdin from /dev/null; returns (exit code, stdout,
+# stderr). stderr goes through a temp file so a chatty child can't wedge on a
+# full pipe while we read stdout.
+sub _run_capture {
+    my (@cmd) = @_;
+    my $errf = File::Temp->new(TMPDIR => 1);
+    my $pid = open my $fh, '-|';
+    return (127, '', "$SELF: fork: $!\n") unless defined $pid;
+    if (!$pid) {
+        open STDIN,  '<',  '/dev/null';
+        open STDERR, '>&', $errf;
+        exec { $cmd[0] } @cmd or POSIX::_exit(127);
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close $fh;
+    my $rc = ($? & 127) ? 128 + ($? & 127) : $? >> 8;
+    seek $errf, 0, 0;
+    my $err = <$errf> // '';
+    return ($rc, $out, $err);
+}
+
 # ---- net-lookup wrapper --------------------------------------------
 
-sub lookup_host {
+# A daemon-supplied value cleared of control characters: C0, DEL, and the
+# UTF-8 encoding of a C1 control (\xc2\x80-\xc2\x9f; "\xc2\x9b" is CSI to a
+# terminal that reads UTF-8). net-lookup's output is bytes, never decoded.
+sub _clean {
+    my ($v) = @_;
+    $v =~ s/(?:[\x00-\x1f\x7f]|\xc2[\x80-\x9f])+/ /g if defined $v;
+    return $v;
+}
+
+# net-lookup's --tsv: a '#rank<TAB>ip<TAB>...' header, then one row per
+# candidate in rank order. Columns are taken by header name, so a later
+# net-lookup may add some; bare address lines without a header (a net-lookup
+# that ignored --tsv) are taken in order. A '#meta<TAB>key=value...' line (the
+# answering daemon, its cluster master, this host's own addresses left out)
+# goes into %$meta when one is given. Every value is cleared of control
+# characters here, whatever net-lookup sent: names come from the daemon, where
+# an unauthenticated OBSERVE can plant "Barrel-\e]52;c;...\a", and the
+# candidate table prints them to the user's terminal.
+sub parse_tsv {
+    my ($text, $meta) = @_;
+    my (@cols, @rows);
+    for my $line (split /\r?\n/, $text // '') {
+        next unless $line =~ /\S/;
+        if ($line =~ /^#(rank\t.*)\z/s) { @cols = split /\t/, $1; next }
+        if ($meta && $line =~ /^#meta\t(.*)\z/s) {
+            for (split /\t/, $1) { $meta->{$1} = _clean($2) if /^([\w-]+)=(.*)\z/s }
+            next;
+        }
+        next if $line =~ /^#/;
+        my %r;
+        if (@cols) {
+            @r{@cols} = map { _clean($_) } split /\t/, $line, -1;
+        } elsif ($line =~ /^(\S+)/) {
+            $r{ip} = $1;
+        }
+        next unless _is_ip_literal($r{ip});
+        $r{rank} = @rows + 1 unless defined $r{rank} && $r{rank} =~ /^\d+\z/;
+        push @rows, \%r;
+    }
+    return [ sort { $a->{rank} <=> $b->{rank} } @rows ];
+}
+
+# Every address net-mgr knows for $host, ranked: one `net-lookup --exact HOST
+# --legs --tsv` call. Returns (rows, known, meta): ([], 0) for a name it
+# doesn't know (or a lookup that failed — said on stderr; the token then
+# passes through as it always has), ([], 1) for a name it knows with no usable
+# address left (net-lookup exit 3), and undef when this net-lookup predates
+# --tsv. meta: its '#meta' fields ({} from an older net-lookup).
+sub _lookup_candidates {
     my ($host) = @_;
-    # Resolve the EXACT alias first. The '$host.*' glob is unanchored, so it
-    # also matches longer SIBLING names — 'Nighthawk' otherwise resolves to
-    # 'NighthawkX6-1'/'NighthawkX6-2', sending ssh (and net-import-dnsmasq
-    # through it) to the wrong box. Fall back to the glob only when there is no
-    # exact match, for interface-suffix aliases (nas3 → nas3-up/down/dwn2).
-    my $ip = _net_lookup_ip("=$host") // _net_lookup_ip("$host.*");
-    # Seed the host-key identity map against the alias we just resolved, so
-    # the machine is recognisable next time it floats to a different IP. Fully
-    # fire-and-forget — never delays or fails the launch.
-    _record_host_key_bg($host, $ip) if defined $ip;
-    return $ip;
+    my ($rc, $out, $err) = _run_capture('net-lookup', @NM_LOOKUP_OPTS,
+                                        '--exact', $host, '--legs', '--tsv');
+    return undef if $rc == 2 && $err =~ /Unknown option/i;
+    if (length $err) {
+        # Its own messages, line by line, but nothing a terminal would act on.
+        (my $e = $err) =~ s/(?:[\x00-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f])+/ /g;
+        print STDERR $e;
+    }
+    my %meta;
+    return ([], 0, {}) if $rc == 1;
+    if ($rc == 3) { parse_tsv($out, \%meta); return ([], 1, \%meta) }
+    if ($rc != 0) {
+        print STDERR "$SELF: net-lookup failed (exit $rc); passing '$host' through unchanged\n";
+        return ([], 0, {});
+    }
+    my $rows = parse_tsv($out, \%meta);
+    return ($rows, 1, \%meta);
+}
+
+# The candidate table, on stderr: for --list, and when nothing answered.
+# $targets: the probe targets ({ ip, port, proxy }) — or, from older callers,
+# the one port every address was probed on. A target probed on another port
+# than the rest shows it ("open:2200"); one reached through a proxy, unprobed,
+# shows "proxy".
+sub _print_candidates {
+    my ($host, $targets, $rows, $res, $pick, $note) = @_;
+    my %t = ref $targets ? (map { ($_->{ip} => $_) } @$targets)
+                         : (map { ($_->{ip} => { ip => $_->{ip}, port => $targets }) } @$rows);
+    my %ports;
+    $ports{ $_->{port} }++ for grep { defined $_->{port} && !defined $_->{proxy} } values %t;
+    my ($common) = sort { $ports{$b} <=> $ports{$a} || $a <=> $b } keys %ports;
+    my $w = 15;
+    for (@$rows) { $w = length $_->{ip} if length $_->{ip} > $w }
+    printf STDERR "%s: %s: %d candidate%s, %s\n", $SELF, $host,
+        scalar @$rows, (@$rows == 1 ? '' : 's'), $note;
+    printf STDERR "    %4s  %-*s  %-7s  %-11s  %5s  %s\n",
+        'rank', $w, 'address', 'live', 'probe', 'ms', 'names';
+    for my $r (@$rows) {
+        my $t = $t{ $r->{ip} } || {};
+        my $p = $res && defined $t->{port} ? $res->{"$r->{ip}:$t->{port}"} : undef;
+        my $state = $p ? $p->{state} . (defined $common && $t->{port} != $common ? ":$t->{port}" : '')
+                  : defined $t->{proxy} ? 'proxy' : '-';
+        printf STDERR "  %2s%4s  %-*s  %-7s  %-11s  %5s  %s\n",
+            ($pick && $pick->{ip} eq $r->{ip} ? '=>' : ''), $r->{rank},
+            $w, $r->{ip}, $r->{live} // '-',
+            $state, $p ? $p->{ms} : '-', $r->{names} // '-';
+    }
+}
+
+# "tcp/22" when every probed target used one port, else "each address's port".
+sub _ports_said {
+    my (@t) = @_;
+    my %p = map { ($_->{port} => 1) } grep { defined $_->{port} } @t;
+    return keys(%p) == 1 ? 'tcp/' . (keys %p)[0] : "each address's own port";
+}
+
+# $host -> the address to hand the app, or undef to leave the token as typed
+# (a name net-mgr doesn't know; --list). %c:
+#   port  => the TCP port the app will use
+#   proxy => why a probe from here would mean nothing for EVERY address (a
+#            ProxyJump the command line or the carried alias settings name,
+#            vncviewer -via): rank 1 is used unprobed
+#   paths => sub (@ips) -> (ip => { port, proxy }, ...): how the app will
+#            reach each address (its own ssh_config view, _ssh_paths). Each is
+#            probed on its own port; one with a proxy is acceptable unprobed,
+#            in rank order, so only the addresses ranked above the first such
+#            one are probed.
+#   hop   => 'ssh' | 'vnc': how this connection can go through a jump host
+#            when nothing answers directly (ssh: a ProxyCommand through the
+#            jump's control master; vnc: a local port forwarded by it). Or
+#   no_hop => WHY it cannot (mosh, rsync's daemon protocol, a non-ssh shell).
+#   jump_args => ssh options for reaching the jump host too (-F CONFIG)
+#   cli_proxy => a proxy the command line itself names (-J, -o ProxyJump=,
+#            vncviewer -via): --via would contradict it
+#   literal => 1: $host is an address (or a name to pass through): no lookup;
+#            only --via does anything with it
+# Exits 255 when the name is known but nothing answered, directly or through
+# a jump host. When the answer goes through a jump host, $HOP says how (the
+# jump, its control socket, the address); with --via and a host net-mgr does
+# not know (or an address) the token stays as typed and $HOP still applies.
+sub lookup_host {
+    my ($host, %c) = @_;
+    $HOP = undef;
+    my $port   = $c{port};
+    my $forced = $OPT{via} && @{ $OPT{via} } ? 1 : 0;
+    if ($forced && !$c{hop}) {
+        print STDERR "$SELF: $host: --via: " . ($c{no_hop} // 'this connection cannot go through a jump host') . "\n";
+        exit 255 unless $OPT{list};
+        return undef;
+    }
+    if ($forced && defined $c{cli_proxy}) {
+        print STDERR "$SELF: $host: --via contradicts the command line's own $c{cli_proxy}; use one of them\n";
+        exit 2;
+    }
+    # One candidate that is not looked up: an address on the command line, or
+    # --ip's; through --via it is still worth a probe through the jump.
+    my $single = sub {
+        my ($ip, $why) = @_;
+        my @t = ({ ip => $ip, port => $port, rank => 1 });
+        return _hop($host, \%c, \@t, [ { rank => 1, ip => $ip, live => '-', names => $why } ], undef, undef, 1);
+    };
+    if ($c{literal}) {
+        return undef unless $forced;
+        $single->($host, 'as given');
+        return undef;
+    }
+    if (defined $OPT{ip} && !$IP_USED++) {
+        return $single->($OPT{ip}, '--ip') if $forced;
+        print STDERR "$SELF: $host: --ip $OPT{ip}: no lookup, no probe\n" if $OPT{list};
+        return $OPT{ip};
+    }
+    my ($rows, $known, $meta) = _lookup_candidates($host);
+    %LOOKUP_META = %{ $meta || {} };
+    if (!defined $rows) {
+        # net-lookup predates --tsv: the old two passes, unprobed.
+        my $ip = _legacy_lookup($host);
+        print STDERR "$SELF: $host: this net-lookup has no --tsv; its --verify pick is "
+                   . ($ip // 'nothing (the name would pass through)') . "\n"
+            if $OPT{list};
+        return $ip;
+    }
+    if (!@$rows && $known) {
+        # Handing the name to DNS here could reach whichever machine has
+        # its old address now.
+        my @own = grep { length } split /,/, $LOOKUP_META{own_dropped} // '';
+        if (@own) {
+            print STDERR "$SELF: $host: known to net-mgr, but its only "
+                       . (@own == 1 ? "address ($own[0]) is" : 'addresses (' . join(', ', @own) . ') are')
+                       . " this machine's own: from here that reaches this machine, not $host; "
+                       . "give one with --ip ADDR\n";
+        } else {
+            print STDERR "$SELF: $host: known to net-mgr, but none of its addresses is "
+                       . "current (each is gone or now another machine's); give one with --ip ADDR\n";
+        }
+        exit 255 unless $OPT{list};
+        return undef;
+    }
+    if (!@$rows) {
+        # Not net-mgr's to resolve: as typed — through the jump with --via
+        # (which then resolves the name).
+        if ($forced) {
+            $single->($host, 'not known to net-mgr');
+            return undef;
+        }
+        print STDERR "$SELF: $host: not known to net-mgr; it would go to "
+                   . "$SPEC{$SELF}{cmd} unchanged\n" if $OPT{list};
+        return undef;
+    }
+
+    my @t = map { { ip => $_->{ip}, port => $port, rank => $_->{rank} } } @$rows;
+    # --via: straight to the jump host, no probe from here.
+    return _hop($host, \%c, \@t, $rows, undef, undef, 1) if $forced;
+    my $skip = $OPT{no_probe}  ? '--no-probe'
+             : $c{proxy}       ? $c{proxy}
+             : !defined $port  ? 'no port to probe'
+             : undef;
+    my $timeout = $OPT{probe_ms} // 1500;
+    my ($res, $pick, $note, @probed);
+    if (!defined $skip && $c{paths}) {
+        my %p = $c{paths}->(map { $_->{ip} } @t);
+        for my $t (@t) {
+            my $p = $p{ $t->{ip} } or next;
+            $t->{port}  = $p->{port} if defined $p->{port};
+            $t->{proxy} = $p->{proxy};
+        }
+    }
+    if (defined $skip) {
+        $pick = $t[0];
+        $note = "rank 1 used unprobed ($skip)";
+    } else {
+        # The first address the app reaches through a proxy is as good as an
+        # open one, unprobed: probe only those ranked above it.
+        my ($k) = grep { defined $t[$_]{proxy} } 0 .. $#t;
+        @probed = defined $k ? @t[0 .. $k - 1] : @t;
+        $res  = @probed ? NetMgr::Reach::probe(\@probed, timeout_ms => $timeout, all => $OPT{list}) : {};
+        $pick = NetMgr::Reach::pick(\@probed, $res) // (defined $k ? $t[$k] : undef);
+        my @n;
+        push @n, 'probed on ' . _ports_said(@probed) . ", $timeout ms each" if @probed;
+        push @n, ($k ? "rank $t[$k]{rank} and below not probed: rank $t[$k]{rank}"
+                     : 'rank 1 used unprobed:')
+               . " goes through $t[$k]{proxy} (ssh_config for $t[$k]{ip})" if defined $k;
+        $note = join '; ', @n;
+    }
+    if ($OPT{list}) {
+        _print_candidates($host, \@t, $rows, $res, $pick, $note);
+        if ($pick) {
+            print STDERR "$SELF: $host: would use $pick->{ip}\n";
+            return undef;
+        }
+        return _hop($host, \%c, \@t, $rows, $res, $note, 0) if $c{hop};
+        print STDERR "$SELF: $host: nothing answered; it would exit 255\n";
+        _say_no_hop($host, \%c);
+        return undef;
+    }
+    if (!$pick) {
+        # Known, and nothing answers from here: through a jump host if one is
+        # there and the app can go through it; else the table and exit 255.
+        return _hop($host, \%c, \@t, $rows, $res, $note, 0) if $c{hop};
+        _print_candidates($host, \@t, $rows, $res, undef, $note);
+        print STDERR "$SELF: $host: no address answered on " . _ports_said(@probed)
+                   . " within $timeout ms; choose one with --ip ADDR (see --list)\n";
+        _say_no_hop($host, \%c);
+        exit 255;
+    }
+    my @better = grep { $_->{rank} < $pick->{rank} } @probed;
+    if (@better) {
+        my ($row) = grep { $_->{ip} eq $pick->{ip} } @$rows;
+        my $names = defined $row->{names} && length $row->{names} && $row->{names} ne '-'
+                  ? ", $row->{names}" : '';
+        my $via = defined $pick->{proxy} ? ", through $pick->{proxy}" : '';
+        printf STDERR "%s: %s: using %s (rank %d%s%s); %d better-ranked address%s "
+                    . "did not answer on %s\n", $SELF, $host, $pick->{ip},
+            $pick->{rank}, $names, $via, scalar @better, (@better == 1 ? '' : 'es'),
+            _ports_said(@better);
+    }
+    # Seed the host-key identity map against the alias, so the machine is
+    # recognisable next time it floats to a different IP — but only for an
+    # address this run saw answer on tcp/22 (what ssh-keyscan reads): an
+    # unverified address may be another machine by now, whose key must not
+    # be bound to this name. Fully fire-and-forget. (Never after a hop: the
+    # target's 22 was not seen from here.)
+    my $seen = $res ? $res->{ NetMgr::Reach::reach_key($pick) } : undef;
+    _record_host_key_bg($host, $pick->{ip})
+        if $seen && $seen->{state} eq 'open' && ($pick->{port} // 0) == 22;
+    return $pick->{ip};
+}
+
+# When the connection cannot hop and a jump host would have been there, say
+# why (once the user knows nothing answered).
+sub _say_no_hop {
+    my ($host, $c) = @_;
+    return if $c->{hop} || !defined $c->{no_hop};
+    my ($specs) = _jump_specs($host);
+    print STDERR "$SELF: $host: $c->{no_hop}\n" if @$specs;
+}
+
+# ---- jump hosts ------------------------------------------------------
+#
+# When a host net-mgr knows answers on none of its addresses from here (a
+# laptop on Wi-Fi behind client isolation, a wired VLAN it cannot route to),
+# the session can often still go through a machine that reaches it — by
+# default the cluster master the answering daemon names (nas3), which sits on
+# every fleet subnet. The jump host is resolved and probed like any host (its
+# own ssh port, `ssh -G JUMP`), then ONE control master is opened to it (ssh
+# -fNM -S SOCKET -o ControlPersist=60, in a private 0700 directory; BatchMode
+# when not on a terminal, so a password or passphrase prompt can never hang a
+# script), connecting to the probed address under the jump's own name
+# (HostName=ADDRESS, so the user's ssh_config for it applies; HostKeyAlias=NAME
+# unless known_hosts has the key under the address, as net-ssh records it).
+# The target's candidates are then tried in parallel through that master
+# (`ssh -S SOCKET -W ADDR:PORT JUMP`, one short-lived channel each): the best-
+# ranked one whose channel opens wins, within a grace window, and the rest are
+# killed. The app goes through the same master: a ProxyCommand for
+# ssh/sftp/scp/rsync and --x11vnc, a local forward (127.0.0.1:PORT) for the
+# VNC viewer. The master exits 60 s after its last channel closes.
+
+# The jump hosts to try, in order: --via, else `via =` in the config (the
+# link's section, [default], top level; `none` turns it off), else the cluster
+# master net-lookup's daemon named (its own name when it IS the master).
+# Never the target itself, nor this machine. Returns (\@specs, where they came
+# from, why there are none).
+sub _jump_specs {
+    my ($host) = @_;
+    return ([], '', '--no-via') if $OPT{no_via};
+    my ($list, $from);
+    if ($OPT{via} && @{ $OPT{via} }) {
+        ($list, $from) = ($OPT{via}, '--via');
+    } elsif (defined(my $cv = config_value($SELF, 'via'))) {
+        return ([], '', 'via = none in ' . config_path())
+            if $cv =~ /^\s*(?:none|off|no|false|0)?\s*\z/i;
+        my @j = grep { length } split /[\s,]+/, $cv;
+        print STDERR "$SELF: ignoring via '$_' in " . config_path() . " (not a host name)\n"
+            for grep { $_ !~ $JUMP_RX } @j;
+        ($list, $from) = ([ grep { $_ =~ $JUMP_RX } @j ], 'via in ' . config_path());
+    } else {
+        my $d = length($LOOKUP_META{daemon} // '') ? "the daemon at $LOOKUP_META{daemon}" : 'the daemon';
+        my $m = $LOOKUP_META{cluster_master} // '';
+        $m = $LOOKUP_META{cluster_member} // ''
+            if !length $m && ($LOOKUP_META{cluster_role} // '') eq 'master';
+        return ([], '', "$d names no cluster master; set 'via = HOST' in "
+                      . config_path() . " or give --via HOST") unless length $m;
+        return ([], '', "$d names '$m' as its cluster master, which is no host name")
+            unless $m =~ $JUMP_RX;
+        ($list, $from) = ([ $m ], "the cluster master per $d");
+    }
+    my $me  = _short_name(eval { require Sys::Hostname; Sys::Hostname::hostname() } // '');
+    my $tgt = _short_name($host);
+    my (@ok, @skip);
+    for my $j (@$list) {
+        my $n = _short_name($j =~ s/^.*\@//r);
+        if    ($n eq $tgt)               { push @skip, "$j is $host itself" }
+        elsif (length $me && $n eq $me)  { push @skip, "$j is this machine" }
+        else                             { push @ok, $j }
+    }
+    return (\@ok, $from, @ok ? undef : (join('; ', @skip) || "no jump host ($from)"));
+}
+
+sub _short_name { my $n = lc($_[0] // ''); $n =~ s/\..*\z//s; return $n }
+
+# Whether ssh may ask the user anything: only with a terminal on stdin.
+sub _on_tty { return -t STDIN ? 1 : 0 }
+
+# Whether this ssh can carry channels through a control master. Cygwin's and
+# MSYS2's cannot: a master comes up and takes -O requests, but a -W channel
+# hands it stdin/stdout, and their AF_UNIX emulation passes no descriptors
+# ("send fds failed"). Windows' own OpenSSH has no ControlMaster at all.
+# Without it every probe through the jump, and the app's ProxyCommand, is a
+# login of its own (as ssh -J is). NET_RUN_APP_HOP_MUX=0 or 1 skips the guess;
+# a mux failure seen in the probes turns it off for the run (_hop).
+sub _hop_mux {
+    return $HOP_MUX if defined $HOP_MUX;
+    my $e = $ENV{NET_RUN_APP_HOP_MUX};
+    return $HOP_MUX = ($e ? 1 : 0) if defined $e && length $e;
+    return $HOP_MUX = 0 if is_cygwin() || $^O =~ /^(?:msys|MSWin32)\z/;
+    my ($rc, $out, $err) = _run_capture('ssh', '-V');
+    return $HOP_MUX = ("$out$err" =~ /OpenSSH_for_Windows/i ? 0 : 1);
+}
+
+# A private directory for control sockets (and the master's setup log): 0700,
+# ours, not a symlink, short enough for a socket path (sun_path is ~104 bytes,
+# and ssh -M binds a 17-character temporary name first).
+sub _hop_dir {
+    my @try = grep { defined }
+        ($ENV{XDG_RUNTIME_DIR} && -d $ENV{XDG_RUNTIME_DIR} ? "$ENV{XDG_RUNTIME_DIR}/net-run-app" : undef),
+        ($ENV{HOME} ? "$ENV{HOME}/.cache/net-mgr/hop" : undef),
+        "/tmp/net-run-app-$<";
+    for my $d (@try) {
+        next if length($d) > 70;
+        eval { make_path($d, { mode => 0700 }) } unless -e $d;
+        my @st = lstat $d or next;
+        next if -l _ || !-d _ || $st[4] != $<;
+        chmod 0700, $d if $st[2] & 077;
+        next if (stat $d)[2] & 077;
+        return $d;
+    }
+    return undef;
+}
+
+# Whether one of ssh's known_hosts files (per `ssh -G`) holds a key for $key
+# (a host, or [host]:port). ssh-keygen -F reads hashed files too.
+sub _known_hosts_has {
+    my ($g, $key) = @_;
+    for my $f (map { split ' ', ($g->{$_} // '') } qw(userknownhostsfile globalknownhostsfile)) {
+        $f =~ s{^~(?=/)}{$ENV{HOME} // '~'}e;
+        next unless -r $f;
+        my ($rc, $out) = _run_capture('ssh-keygen', '-F', $key, '-f', $f);
+        return 1 if $rc == 0 && $out =~ /\S/;
+    }
+    return 0;
+}
+
+# The jump host as $spec names it ([user@]host), resolved: its ssh port and
+# config (`ssh -G HOST`), then — unless that config already sends it through
+# a proxy of its own, or net-mgr does not know it (then it goes by name, as
+# ssh would) — net-lookup's candidates for it, probed on that port, best-
+# ranked open one wins. Returns ($jump, undef) or (undef, why not). Under
+# --list its candidate table is printed.
+sub _jump_resolve {
+    my ($spec, $jargs, $target_ips, $from) = @_;
+    my ($name) = $spec =~ /([^\@]+)\z/;
+    my %j = (spec => $spec, name => $name, dest => $spec, args => [ @{ $jargs || [] } ], from => $from);
+    my $g = $j{sshg} = ssh_config($name, @{ $j{args} });
+    $j{port} = ($g->{port} && $g->{port} =~ /^\d+\z/) ? $g->{port} + 0 : 22;
+    if (defined(my $p = ssh_proxy($g))) {
+        $j{label} = "$name (through its own $p)";
+        print STDERR "$SELF: $name: the jump host ($from); its ssh_config sends it through $p: not probed\n"
+            if $OPT{list};
+        return \%j;
+    }
+    my ($rows, $known) = _lookup_candidates($name);
+    if (!$rows || !@$rows) {
+        return (undef, "the jump host $name is known to net-mgr, but none of its addresses is current")
+            if $rows && $known;
+        $j{label} = $name;
+        print STDERR "$SELF: $name: the jump host ($from); not known to net-mgr: by name, as ssh resolves it, not probed\n"
+            if $OPT{list};
+        return \%j;
+    }
+    my %tip = map { ($_ => 1) } @{ $target_ips || [] };
+    if (my ($same) = grep { $tip{ $_->{ip} } } @$rows) {
+        return (undef, "the jump host $name shares $same->{ip} with the target: it is the host itself");
+    }
+    my @t = map { { ip => $_->{ip}, port => $j{port}, rank => $_->{rank} } } @$rows;
+    my $timeout = $OPT{probe_ms} // 1500;
+    my $res  = NetMgr::Reach::probe(\@t, timeout_ms => $timeout, all => $OPT{list});
+    my $pick = NetMgr::Reach::pick(\@t, $res);
+    _print_candidates($name, \@t, $rows, $res, $pick,
+                      "the jump host ($from); probed on tcp/$j{port}, $timeout ms each") if $OPT{list};
+    return (undef, "the jump host $name: no address answered on tcp/$j{port} within $timeout ms")
+        unless $pick;
+    $j{jip}   = $pick->{ip};
+    $j{label} = "$name ($pick->{ip})";
+    return \%j;
+}
+
+# ssh options that reach the jump host the way it was resolved: the probed
+# address as HostName, so `ssh JUMP` keeps the user's ssh_config for it (User,
+# Port, IdentityFile), plus the known_hosts name to check its key under — the
+# name (or the config's own HostKeyAlias / HostName) when known_hosts has it
+# there, the address when it has it only there (net-ssh connects by address),
+# else the name — and the command line's -F.
+sub _jump_ssh_opts {
+    my ($j) = @_;
+    my @o;
+    if (defined $j->{jip}) {
+        push @o, '-o', "HostName=$j->{jip}";
+        my $g = $j->{sshg} || {};
+        if (!defined $j->{hostkeyalias}) {
+            my $cfg_host = $g->{hostname} // '';
+            my $ipkey = $j->{port} == 22 ? $j->{jip} : "[$j->{jip}]:$j->{port}";
+            $j->{hostkeyalias} =
+                  length($g->{hostkeyalias} // '')               ? ''          # the config's own, left alone
+                : _known_hosts_has($g, $j->{name})               ? $j->{name}
+                : (length $cfg_host && lc $cfg_host ne lc $j->{name} && !_is_ip_literal($cfg_host)
+                   && _known_hosts_has($g, $cfg_host))           ? $cfg_host
+                : _known_hosts_has($g, $ipkey)                   ? ''
+                :                                                  $j->{name};
+        }
+        push @o, '-o', "HostKeyAlias=$j->{hostkeyalias}" if length $j->{hostkeyalias};
+    }
+    return (@o, @{ $j->{args} || [] });
+}
+
+# Open the control master to $j. On a terminal ssh may ask for a password,
+# passphrase or host-key confirmation (on /dev/tty); otherwise BatchMode=yes and
+# at most $MASTER_TIMEOUT s. ssh's own messages go to a log in the private
+# directory (the backgrounded master keeps writing there, never to the user's
+# terminal), read here when the setup fails. Returns (1) or (0, why).
+sub _jump_master {
+    my ($j) = @_;
+    my $dir = _hop_dir()
+        // return (0, 'no private directory for the control socket ($HOME/.cache/net-mgr/hop, /tmp/net-run-app-UID)');
+    my $sock = sprintf '%s/j%d-%d', $dir, $$, ++$MASTER_N;
+    my @cmd  = ('ssh', '-fNM', '-S', $sock, '-o', 'ControlPersist=60',
+                '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+                '-o', 'ConnectTimeout=5', (_on_tty() ? () : ('-o', 'BatchMode=yes')),
+                @JUMP_QUIET, _jump_ssh_opts($j), $j->{dest});
+    @$j{qw(sock master_cmd)} = ($sock, \@cmd);
+    unlink $sock;
+    my ($rc, $why) = _ssh_until_bg(\@cmd, "$sock.log");
+    # The socket is there by the time the foreground ssh exits; allow a beat.
+    for (1 .. 20) { last if $rc ne '0' || -S $sock; select undef, undef, undef, 0.05 }
+    return (1) if $rc eq '0' && -S $sock;
+    _jump_close($j) if -S $sock;
+    return (0, $rc eq '0' ? 'ssh made no control socket' : $why);
+}
+
+# Run an ssh that puts itself in the background (-f) once it is logged in,
+# and wait for the foreground part: on a terminal ssh may ask (on /dev/tty);
+# otherwise stdin is /dev/null and it gets at most $MASTER_TIMEOUT s. Its
+# messages go to $log, never to the user's terminal (the background part
+# keeps writing there), and are read here. Returns (exit code or 'timeout',
+# why it failed in a line).
+sub _ssh_until_bg {
+    my ($cmd, $log) = @_;
+    my $tty = _on_tty();
+    unlink $log;
+    my $pid = fork;
+    return (127, "fork: $!") unless defined $pid;
+    if (!$pid) {
+        open STDIN, '<', '/dev/null' unless $tty;
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', $log;
+        exec { $cmd->[0] } @$cmd or POSIX::_exit(127);
+    }
+    my $deadline = $tty ? undef : time + $MASTER_TIMEOUT;
+    my $rc;
+    while (1) {
+        my $w = waitpid $pid, POSIX::WNOHANG();
+        if ($w == $pid) { $rc = ($? & 127) ? 128 + ($? & 127) : $? >> 8; last }
+        if (defined $deadline && time >= $deadline) {
+            kill 'TERM', $pid;
+            select undef, undef, undef, 0.3;
+            kill 'KILL', $pid;
+            waitpid $pid, 0;
+            $rc = 'timeout';
+            last;
+        }
+        select undef, undef, undef, 0.05;
+    }
+    my $err = '';
+    if (open my $fh, '<', $log) { local $/; $err = <$fh> // ''; close $fh }
+    unlink $log;
+    return ($rc, $rc eq 'timeout' ? "no answer within $MASTER_TIMEOUT s" : _ssh_why($err, $rc));
+}
+
+# ssh's own last words (up to three lines, no debug, nor -v's version
+# banner), else its exit code.
+sub _ssh_why {
+    my ($err, $rc) = @_;
+    my @lines = grep { length && !/^debug\d*:/ && !/^OpenSSH_[^,]*,/ } map { s/^\s+|[\s.]+$//gr } split /\r?\n/, _clean_lines($err // '');
+    return @lines ? join('; ', @lines[ ($#lines > 2 ? $#lines - 2 : 0) .. $#lines ]) : "ssh exited $rc";
+}
+
+# Control characters out of a multi-line message, newlines kept.
+sub _clean_lines {
+    my ($v) = @_;
+    $v =~ s/(?:[\x00-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f])+/ /g if defined $v;
+    return $v // '';
+}
+
+# Close $j's master (after --list, or when nothing answered through it).
+sub _jump_close {
+    my ($j) = @_;
+    return unless $j;
+    # ($j may be $HOP, a copy: matched by socket, or by spec without one.)
+    delete $JUMP_UP{$_} for grep { my $u = $JUMP_UP{$_};
+                                   $j->{sock} ? ($u->{sock} // '') eq $j->{sock}
+                                              : !$u->{sock} && $_ eq ($j->{spec} // '') } keys %JUMP_UP;
+    return unless $j->{sock};
+    if (-S $j->{sock}) {
+        my $pid = fork;
+        if (defined $pid && !$pid) {
+            open STDIN, '<', '/dev/null'; open STDOUT, '>', '/dev/null'; open STDERR, '>', '/dev/null';
+            # -F /dev/null: a control request needs only the socket.
+            exec('ssh', '-F', '/dev/null', '-S', $j->{sock}, '-O', 'exit', $j->{dest}) or POSIX::_exit(127);
+        }
+        if ($pid) {
+            for (1 .. 100) { last if waitpid($pid, POSIX::WNOHANG()) == $pid; select undef, undef, undef, 0.05 }
+            kill 'KILL', $pid if kill 0, $pid;
+            waitpid $pid, POSIX::WNOHANG();
+        }
+    }
+    unlink $j->{sock} if -e $j->{sock} && !-S $j->{sock};
+}
+
+# Which of @$targets ({ ip, port, rank }) answers THROUGH the jump host:
+# `ssh -v -S SOCKET -W ADDR:PORT JUMP` per target, all at once (at most
+# max_parallel), each a channel on the one master. The master answers a -W
+# request only once the jump's own connect to ADDR:PORT is through ("master
+# session id" under -v), or refuses it ("Stdio forwarding request failed"), so
+# that is the verdict: open, or failed; a banner on stdout (sshd and VNC
+# servers speak first) is the same as open. Nothing within timeout_ms is a
+# timeout. Like Reach::probe it stops once the best-ranked open target is
+# decided (or grace_ms after the first open), unless all => 1; every channel
+# still running is killed then. ProxyCommand=false: should the master be gone,
+# the probe fails instead of opening a connection of its own. A channel the
+# master cannot take at all ("send fds failed": no descriptor passing, as on
+# Cygwin) sets $j->{probe_mux_err}.
+#
+# Without a master ($j->{plain}) each probe is a login of its own, `ssh -v
+# -o BatchMode=yes -W ADDR:PORT JUMP`: the banner is the open verdict, an
+# "open failed" after "Authenticated to" the failed one. The first runs alone
+# until it is logged in, so a jump that refuses the key costs one failed
+# login, not one per candidate; one that ends before it is logged in sets
+# $j->{probe_jump_err} and stops the rest. Returns
+# { "ip:port" => { state, ms, banner?, why? } }.
+sub _jump_probe {
+    my ($j, $targets, %o) = @_;
+    my $timeout = ($o{timeout_ms}   // 2500) / 1000;
+    my $grace   = ($o{grace_ms}     // 300)  / 1000;
+    my $maxpar  =  $o{max_parallel} // 8;
+    my $plain   = $j->{plain} ? 1 : 0;
+    my ($authed, $abort) = (!$plain, 0);
+    delete @$j{qw(probe_mux_err probe_jump_err)};
+    require Time::HiRes;
+    require IO::Select;
+    my $now = \&Time::HiRes::time;
+    my (@order, %seen);
+    for my $t (sort { ($a->{rank} // 1e9) <=> ($b->{rank} // 1e9) } @$targets) {
+        my $k = NetMgr::Reach::reach_key($t);
+        push @order, { %$t, key => $k } unless $seen{$k}++;
+    }
+    my (%res, %run, $first_open);
+    my @queue = @order;
+    my $sel = IO::Select->new;
+    my $finish = sub {
+        my ($r, $state) = @_;
+        return if $res{ $r->{t}{key} };
+        my $ms = int(($now->() - $r->{start}) * 1000 + 0.5);
+        my $why;
+        if ($state ne 'open') {
+            $authed = $r->{authed} = 1 if $plain && $r->{errbuf} =~ $JUMP_AUTHED_RX;
+            if ($plain && !$r->{authed}) {
+                # Never got as far as the target: the jump host's problem.
+                $why = $state eq 'timeout' ? "no login to $j->{name} within $ms ms"
+                                           : _ssh_why($r->{errbuf}, 255);
+                if (!$authed) { $j->{probe_jump_err} //= $why; $abort = 1 }
+            } elsif ($state eq 'failed') {
+                $why = _ssh_why($r->{errbuf}, 255);
+            }
+        }
+        $res{ $r->{t}{key} } = { state => $state, ms => $ms,
+                                 (defined $r->{banner} ? (banner => $r->{banner}) : ()),
+                                 (defined $why ? (why => $why) : ()) };
+        $first_open //= $now->() if $state eq 'open';
+    };
+    my $stop = sub {                 # end one channel: EOF on its stdin, TERM, reap
+        my ($r) = @_;
+        $sel->remove($_) for grep { defined } @$r{qw(out err)};
+        close $_ for grep { defined } @$r{qw(in out err)};
+        kill 'TERM', $r->{pid} if $r->{pid};
+        delete $run{ $r->{t}{key} };
+        push @{ $j->{reap} }, $r->{pid} if $r->{pid};
+    };
+    my $decided = sub {
+        return 1 if keys(%res) == @order;
+        return 1 if $abort && !%run;
+        return 0 if $o{all} || !defined $first_open;
+        for my $t (@order) {
+            my $r = $res{ $t->{key} };
+            return 1 if $r && $r->{state} eq 'open';
+            last unless $r;
+        }
+        return $now->() >= $first_open + $grace;
+    };
+    while (!$decided->()) {
+        while (@queue && !$abort && keys(%run) < ($authed ? $maxpar : 1)) {
+            my $t = shift @queue;
+            my $hp = $t->{ip} =~ /:/ ? "[$t->{ip}]:$t->{port}" : "$t->{ip}:$t->{port}";
+            my ($in_r, $in_w, $out_r, $out_w, $err_r, $err_w);
+            pipe($in_r, $in_w) && pipe($out_r, $out_w) && pipe($err_r, $err_w) or do {
+                $res{ $t->{key} } = { state => 'failed', ms => 0, why => "pipe: $!" }; next;
+            };
+            my $start = $now->();
+            my $pid = fork;
+            if (defined $pid && !$pid) {
+                close $in_w; close $out_r; close $err_r;
+                open STDIN, '<&', $in_r; open STDOUT, '>&', $out_w; open STDERR, '>&', $err_w;
+                my @via = $plain
+                    ? ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', @JUMP_PLAIN, _jump_ssh_opts($j))
+                    : ('-S', $j->{sock}, '-o', 'ControlMaster=no', '-o', 'BatchMode=yes',
+                       '-o', 'ProxyCommand=false');
+                exec('ssh', '-v', @via, '-W', $hp, $j->{dest}) or POSIX::_exit(127);
+            }
+            close $in_r; close $out_w; close $err_w;
+            if (!defined $pid) {
+                close $_ for $in_w, $out_r, $err_r;
+                $res{ $t->{key} } = { state => 'failed', ms => 0, why => "fork: $!" };
+                next;
+            }
+            my $r = { t => $t, pid => $pid, in => $in_w, out => $out_r, err => $err_r,
+                      start => $start, errbuf => '' };
+            $run{ $t->{key} } = $r;
+            $sel->add($out_r, $err_r);
+        }
+        last if $decided->();
+        my @wake = map { defined $_->{opened} ? $_->{opened} + 0.2 : $_->{start} + $timeout } values %run;
+        push @wake, $first_open + $grace if defined $first_open && !$o{all};
+        last unless @wake;
+        my $wait = (sort { $a <=> $b } @wake)[0] - $now->();
+        $wait = 0 if $wait < 0;
+        my @ready = $sel->can_read($wait > 0.25 ? 0.25 : $wait);
+        for my $fh (@ready) {
+            my ($r) = grep { ($_->{out} && $_->{out} == $fh) || ($_->{err} && $_->{err} == $fh) } values %run;
+            next unless $r;
+            my $n = sysread $fh, my $buf, 4096;
+            if ($r->{out} && $fh == $r->{out}) {
+                if ($n) {
+                    ($r->{banner}) = _clean($buf) =~ /^\s*(.{1,60})/s;
+                    $r->{banner} =~ s/\s+\z// if defined $r->{banner};
+                    $finish->($r, 'open');
+                    $res{ $r->{t}{key} }{banner} //= $r->{banner} if defined $r->{banner};
+                    $stop->($r);
+                    next;
+                }
+                $sel->remove($fh); close $fh; $r->{out} = undef;
+            } else {
+                if ($n) {
+                    $r->{errbuf} .= $buf;
+                    $authed = $r->{authed} = 1 if $plain && !$r->{authed} && $r->{errbuf} =~ $JUMP_AUTHED_RX;
+                    if (!$plain && $r->{errbuf} =~ $MUX_BROKEN_RX) {
+                        # Not the target's verdict: this master takes no channels.
+                        $j->{probe_mux_err} //= _ssh_why($r->{errbuf}, 255);
+                        $finish->($r, 'failed');
+                        $stop->($r);
+                    } elsif (!$plain && $r->{errbuf} =~ /master session id/) {
+                        # Open. The server's banner (sshd, VNC speak first)
+                        # usually follows at once: give it a moment.
+                        $finish->($r, 'open');
+                        $r->{opened} //= $now->();
+                    } elsif ($r->{errbuf} =~ /Stdio forwarding request failed|stdio forwarding failed|Master refused stdio|open failed|Control socket connect|mux_client_\w+: (?:read|write)/i) {
+                        $finish->($r, 'failed');
+                        $stop->($r);
+                    }
+                    next;
+                }
+                $sel->remove($fh); close $fh; $r->{err} = undef;
+            }
+            if (!$r->{out} && !$r->{err}) {         # both closed: it exited without a verdict
+                $finish->($r, 'failed');
+                $stop->($r);
+            }
+        }
+        my $late = $now->();
+        for my $r (values %run) {
+            if (waitpid($r->{pid}, POSIX::WNOHANG()) == $r->{pid}) {
+                # Exited: what it wrote last is still in the pipes.
+                $r->{pid} = undef;
+                my $got_out = 0;
+                for my $k (qw(out err)) {
+                    next unless $r->{$k};
+                    while ((sysread($r->{$k}, my $buf, 4096) // 0) > 0) {
+                        if ($k eq 'out') { $got_out = 1 } else { $r->{errbuf} .= $buf }
+                    }
+                }
+                $finish->($r, ($got_out || $r->{errbuf} =~ /master session id/) ? 'open' : 'failed');
+                $stop->($r);
+            } elsif ($late >= $r->{start} + $timeout || (defined $r->{opened} && $late >= $r->{opened} + 0.2)) {
+                $finish->($r, 'timeout');
+                $stop->($r);
+            }
+        }
+    }
+    for my $r (values %run) {           # stopped early: not decided in time
+        $finish->($r, 'timeout');
+        $res{ $r->{t}{key} }{undecided} = 1 if $res{ $r->{t}{key} }{state} eq 'timeout';
+        $stop->($r);
+    }
+    $res{ $_->{key} } //= { state => 'timeout', ms => 0, undecided => 1 } for @queue;
+    _reap($j);
+    return \%res;
+}
+
+# Reap the probe channels: TERM was sent; KILL whatever is left after 0.5 s.
+sub _reap {
+    my ($j) = @_;
+    my @p = grep { defined } @{ delete $j->{reap} || [] };
+    for my $i (1 .. 10) {
+        @p = grep { waitpid($_, POSIX::WNOHANG()) == 0 } @p;
+        last unless @p;
+        select undef, undef, undef, 0.05;
+    }
+    for my $p (@p) { kill 'KILL', $p; waitpid $p, 0 }
+}
+
+# One word of a ProxyCommand: ssh expands %-tokens in it first (so a literal
+# % is %%), then runs it with sh -c.
+sub _pc_quote {
+    my ($w) = @_;
+    $w =~ s/%/%%/g;
+    return $w if $w =~ m{^[\w/.,:\@+=-]+\z};
+    $w =~ s/'/'\\''/g;
+    return "'$w'";
+}
+
+# The ProxyCommand that takes the app through $j's master: a -W channel to
+# the target ('[%h]:%p', which ssh fills in per connection, bracketed as ssh's
+# own ProxyJump does: an IPv6 end of scp -3 needs it, an IPv4 one takes it).
+# Should the master be gone, the same command reaches the jump on its own.
+# Without a master ($j->{plain}) it is a login of its own, as ssh -J is
+# (BatchMode off a terminal).
+sub _hop_proxycommand {
+    my ($j) = @_;
+    my @via = $j->{plain}
+        ? ((_on_tty() ? () : ('-o', 'BatchMode=yes')), @JUMP_PLAIN)
+        : ('-S', $j->{sock}, '-o', 'ControlMaster=no');
+    return join ' ', 'ssh', (map { _pc_quote($_) } @via, _jump_ssh_opts($j)),
+                     '-W', "'[%h]:%p'", _pc_quote($j->{dest});
+}
+
+# A local forward through $j's master, 127.0.0.1:PORT -> $ip:$port (for a VNC
+# viewer, which cannot take a ProxyCommand). It lives in the master, so it
+# lasts while the viewer is connected and ends 60 s after (ControlPersist), or
+# 60 s after setup when nothing connects. The control request is made with
+# -F /dev/null: it needs only the socket, and with the user's ssh_config it
+# would send that Host block's own forwards along (taken, or to be taken).
+# Without a master, an ssh of its own does it: `ssh -f -L ... JUMP sleep 60`,
+# which ends once the sleep is over and the viewer has gone (vncviewer -via's
+# way; any forwards the jump's Host block sets come up with it). Returns the
+# local port, or undef.
+sub _hop_forward {
+    my ($j, $ip, $port) = @_;
+    require IO::Socket::INET;
+    my $dst = $ip =~ /:/ ? "[$ip]" : $ip;
+    for my $try (1 .. 3) {
+        my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp',
+                                      Listen => 1, ReuseAddr => 1) or next;
+        my $lp = $s->sockport;
+        close $s;
+        my $fwd = "127.0.0.1:$lp:$dst:$port";
+        my ($rc, $err);
+        if ($j->{plain}) {
+            my $dir = _hop_dir() // File::Temp::tempdir(CLEANUP => 1);
+            ($rc, $err) = _ssh_until_bg([ 'ssh', '-f', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=5',
+                                          (_on_tty() ? () : ('-o', 'BatchMode=yes')), @JUMP_PLAIN,
+                                          '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'Tunnel=no',
+                                          '-o', 'PermitLocalCommand=no', '-L', $fwd,
+                                          _jump_ssh_opts($j), $j->{dest}, 'sleep', '60' ],
+                                        sprintf('%s/f%d-%d.log', $dir, $$, $try));
+        } else {
+            (my $r, undef, $err) = _run_capture('ssh', '-F', '/dev/null', '-S', $j->{sock}, '-O', 'forward',
+                                                '-L', $fwd, $j->{dest});
+            ($rc, $err) = ($r, _clean_lines($err) =~ s/\s+\z//r);
+        }
+        return $lp if $rc eq '0';
+        $j->{forward_err} = $err;
+    }
+    return undef;
+}
+
+# Nothing answered directly (or --via): go through a jump host. Tries each one
+# _jump_specs gives in order: resolve and probe it, open its master, try the
+# target's candidates through it. Returns the address (and sets $HOP), or
+# undef under --list after printing the plan. When no jump works: the
+# candidate table, one line per jump tried, and exit 255.
+sub _hop {
+    my ($host, $c, $t, $rows, $res, $note, $forced) = @_;
+    my $list = $OPT{list};
+    my ($specs, $from, $why_none) = _jump_specs($host);
+    my @fail;
+    my $give_up = sub {
+        my ($last) = @_;
+        if (!$list) {
+            my $n = $note // ($forced ? 'not probed from here (--via)' : '');
+            _print_candidates($host, $t, $rows, $res, undef, $n) unless $forced;
+        }
+        print STDERR "$SELF: $host: $_\n" for @fail, $last;
+        exit 255 unless $list;
+        return undef;
+    };
+    my $direct = $forced ? '' : 'no direct path from here; ';
+    unless (@$specs) {
+        return $give_up->($forced ? "--via: $why_none"
+                         : $list ? "nothing answered, and there is no jump host to go through ($why_none); it would exit 255"
+                         : "no address answered on " . _ports_said(@$t)
+                         . " within " . ($OPT{probe_ms} // 1500) . " ms, and no jump host to go"
+                         . " through ($why_none); choose one with --ip ADDR (see --list)");
+    }
+    my @tips = map { $_->{ip} } @$t;
+    for my $spec (@$specs) {
+        # One master per jump host per run (scp -3 a:/x b:/y through nas3 twice).
+        my $up = $JUMP_UP{$spec};
+        $up = undef if $up && !$up->{plain} && !-S ($up->{sock} // '');
+        my ($j, $why) = $up ? ($up) : _jump_resolve($spec, $c->{jump_args}, \@tips, $from);
+        if (!$j) { push @fail, $why; next }
+        print STDERR "$SELF: $host: ${direct}would go through $j->{label}\n" if $list;
+        $j->{plain} = 1 if !$up && !_hop_mux();
+        if (!$up && !$j->{plain}) {
+            # On a terminal ssh may ask now: say first whose question it is.
+            print STDERR "$SELF: $host: ${direct}logging in to the jump host $j->{label} first; "
+                       . "a password or host-key question now is $j->{name}'s\n" if !$list && _on_tty();
+            my ($ok, $merr) = _jump_master($j);
+            if (!$ok) {
+                push @fail, "no control connection to the jump host $j->{label}: $merr" . _jump_hint($j, $merr);
+                print STDERR "$SELF: $host: control master: @{ $j->{master_cmd} }\n" if $list;
+                next;
+            }
+        }
+        $JUMP_UP{$spec} = $j;
+        if ($list) {
+            print STDERR $j->{plain}
+                ? "$SELF: $host: no connection sharing with this ssh (Cygwin, MSYS2 or Windows' OpenSSH, "
+                  . "or NET_RUN_APP_HOP_MUX=0): each probe through $j->{name} logs in to it on its own\n"
+                : "$SELF: $host: control master to $j->{label} is up: @{ $j->{master_cmd} }\n";
+        }
+        my ($pick, $jres, $jnote) = _hop_try($j, $t, $c);
+        if (!$pick && !$j->{plain} && defined $j->{probe_mux_err}) {
+            # Not the targets' verdict: this ssh carries no channels through a
+            # master. Plain logins instead, for the rest of the run.
+            print STDERR "$SELF: $host: the control master to $j->{name} carries no channels here "
+                       . "($j->{probe_mux_err}); logging in to it per connection instead\n" if $list;
+            _jump_close($j);
+            delete $j->{sock};
+            ($HOP_MUX, $j->{plain}, $JUMP_UP{$spec}) = (0, 1, $j);
+            ($pick, $jres, $jnote) = _hop_try($j, $t, $c);
+        }
+        if (!$pick && $j->{plain} && defined $j->{probe_jump_err}) {
+            my $e = $j->{probe_jump_err};
+            if (_on_tty() && $e =~ /Permission denied|Host key verification failed|No more authentication/i) {
+                # The probes are BatchMode; the app's own ssh can ask: rank 1,
+                # unprobed, with nas3's question first.
+                $pick = $t->[0];
+                print STDERR "$SELF: $host: cannot probe through $j->{name} without a key login there ($e); "
+                           . ($list ? 'would try' : 'trying') . " rank 1, $pick->{ip}; $j->{name} will ask first\n";
+                if ($list) {
+                    print STDERR "$SELF: $host: would go through $j->{name} to $pick->{ip}\n";
+                    return undef;
+                }
+            } else {
+                _print_candidates("$host (through $j->{name})", $t, $rows, $jres, undef, $jnote) if $list;
+                push @fail, "no login to the jump host $j->{label}: $e" . _jump_hint($j, $e);
+                _jump_close($j);
+                next;
+            }
+        }
+        if ($list) {
+            _print_candidates("$host (through $j->{name})", $t, $rows, $jres, $pick, $jnote);
+            _jump_close($j);
+            if ($pick) {
+                print STDERR "$SELF: $host: would go through $j->{name} to $pick->{ip}\n";
+                return undef;
+            }
+            push @fail, "nothing answered through $j->{name} either";
+            next;
+        }
+        if (!$pick) {
+            _print_candidates("$host (through $j->{name})", $t, $rows, $jres, undef, $jnote);
+            _jump_close($j);
+            push @fail, "nothing answered through $j->{name} either";
+            next;
+        }
+        printf STDERR "%s: %s: %sgoing through %s to %s%s\n", $SELF, $host, $direct, $j->{name},
+            $pick->{ip}, $forced ? ' (--via)' : '';
+        $HOP = { %$j, ip => $pick->{ip}, port => $pick->{port} };     # ip: the target's
+        return $pick->{ip};
+    }
+    return $give_up->($list ? 'it would exit 255'
+                            : 'choose an address with --ip ADDR, or a jump host with --via HOST (see --list)');
+}
+
+# The target's candidates through $j: probed (all of them under --list), or
+# rank 1 when there is nothing to probe. Returns (pick, results, note).
+sub _hop_try {
+    my ($j, $t, $c) = @_;
+    return ($t->[0], undef, "rank 1 used unprobed through $j->{name}" . ($OPT{no_probe} ? ' (--no-probe)' : ''))
+        if $OPT{no_probe} || !defined $c->{port};
+    # A plain probe logs in to the jump first.
+    my $timeout = ($OPT{probe_ms} // 1500) + ($j->{plain} ? 3000 : 1000);
+    my $jres = _jump_probe($j, $t, timeout_ms => $timeout, all => $OPT{list});
+    return (NetMgr::Reach::pick($t, $jres), $jres,
+            'probed on ' . _ports_said(@$t) . " through $j->{name}"
+            . ($j->{plain} ? ' (a login each)' : '') . ", $timeout ms each");
+}
+
+# What a failed login to the jump host most likely needs.
+sub _jump_hint {
+    my ($j, $err) = @_;
+    return "; going through $j->{name} needs an ssh login there that works from here, i.e. your key on $j->{name}"
+         . (_on_tty() ? '' : ' (not on a terminal, so BatchMode=yes: no password or passphrase prompt)')
+        if $err =~ /Permission denied|password|passphrase|publickey|Too many authentication/i;
+    return "; its host key is not (or no longer) what known_hosts holds for "
+         . ($j->{hostkeyalias} || $j->{jip} || $j->{name}) . " (ssh $j->{name} once on a terminal to check it)"
+        if $err =~ /Host key verification failed|IDENTIFICATION HAS CHANGED/i;
+    return '';
+}
+
+# The previous resolution, for a net-lookup without --tsv: the exact alias
+# first (quoted — '=' in a pattern means '.*' to net-lookup), then the
+# alias as a prefix for interface-suffix names (nas3 → nas3-up/down/dwn2).
+sub _legacy_lookup {
+    my ($host) = @_;
+    return _net_lookup_ip(quotemeta $host) // _net_lookup_ip(quotemeta($host) . '.*');
 }
 
 sub _net_lookup_ip {
@@ -659,10 +2474,19 @@ sub _net_lookup_ip {
     return $ip;
 }
 
+# Whether NET_RUN_APP_NO_RECORD asks for no host-key recording (set, and not 0).
+sub _no_record {
+    my $v = $ENV{NET_RUN_APP_NO_RECORD};
+    return defined $v && length $v && $v ne '0';
+}
+
 # Double-fork a detached `net-lookup --record-key` so it outlives our exec of
 # ssh/vnc and leaves no zombie (the grandchild is reparented to init).
 sub _record_host_key_bg {
     my ($name, $ip) = @_;
+    # NET_RUN_APP_NO_RECORD=1: record nothing (tests; a run that must not
+    # write to the daemon; a host you would rather not have keyscanned).
+    return if _no_record();
     my $pid = fork;
     return unless defined $pid;
     if ($pid) { waitpid($pid, 0); return }   # reap the short-lived middle child
@@ -678,3 +2502,81 @@ sub _record_host_key_bg {
     exec('net-lookup', @NM_LOOKUP_OPTS, '--record-key', '--keyname', $name, $ip)
         or POSIX::_exit(0);
 }
+
+sub usage {
+    my $spec = $SPEC{$SELF};
+    my $me   = $spec ? $SELF : join('|', sort keys %SPEC);
+    my $cmd  = $spec ? $spec->{cmd} : 'APP';
+    my $dest = !$spec                     ? 'host'
+             : $spec->{layout} eq 'vnc'   ? 'host[:N|::PORT]'
+             : $spec->{layout} eq 'rsync' ? '[user@]host:path'
+             :                              '[user@]host';
+    return <<"USAGE";
+Usage: $me [net-run-app options] [$cmd arguments with $dest]
+
+Resolves the host to the best address that answers from here and runs
+$cmd with it: every address net-mgr knows for the name (net-lookup
+--exact HOST --legs) is probed on ${cmd}'s port at once, and the
+best-ranked one that opens is used. A name net-mgr doesn't know goes to
+$cmd unchanged. A known name where nothing answers goes through a jump
+host (below) when there is one; else it lists the candidates and exits
+255.
+
+For the ssh-based apps the alias's Port, ProxyJump and ProxyCommand from
+ssh_config travel with the rewritten address (as -o options; in rsync's
+-e and mosh's --ssh command; mosh takes Port only), and each candidate
+is probed the way $cmd will reach it — by `ssh -G ADDRESS`, so a Host
+block that matches the address (Host 192.168.223.* ProxyJump nas3)
+counts. An address reached through a proxy is used unprobed, in rank
+order. vncviewer -via goes to vncviewer, never remmina.
+
+Jump host: when no address answers from here, it goes through a jump
+host instead — the cluster master the daemon names (e.g. nas3), or
+`via = HOST[,HOST...]` in ~/.net-run-app.conf (top level, [default] or
+the [$me] section; `via = none` turns it off). One ssh control master
+is opened to it (ssh -fNM -S SOCKET -o ControlPersist=60; BatchMode=yes
+unless on a terminal, where ssh may ask for a password), the addresses
+are tried through it (ssh -S SOCKET -W ADDR:PORT), and $cmd goes through
+it too: -o ProxyCommand='ssh -S SOCKET -W %h:%p JUMP' for ssh, sftp,
+scp, rsync (in its --rsh) and --x11vnc; a local port the master forwards
+(127.0.0.1::PORT) for the VNC viewer. Your ssh key (or, on a terminal,
+your password) must work on the jump host. mosh and rsync's daemon
+(host::module) cannot go through one. The master exits 60 s after its
+last session ends. No host key is recorded for an address reached so.
+
+net-run-app options (only before the first argument that isn't one):
+  --server NAME | --listen HOST:PORT
+                  the net-mgr daemon that resolves the name
+  --list          print every candidate (rank, address, liveness, probe
+                  result, names) to stderr, and the jump-host plan when it
+                  would go through one; run nothing, record nothing
+  --ip ADDR       use ADDR: no lookup, no probe
+  --no-probe      use net-lookup's rank 1 without probing
+  --probe-ms N    connect timeout per address in ms (default 1500)
+  --via HOST[,HOST...]
+                  go through this jump host ([user\@]host), without trying
+                  the host directly
+  --no-via        never go through a jump host
+  --rescan        Cygwin: forget the saved Windows viewer and look again
+  --x11vnc [--scale F] [user\@]host:N [ssh options]
+                  net-vnc: start x11vnc on display N over ssh, tunnel to it
+  --help          this text (${cmd}'s own: man $cmd)
+
+Environment:
+  NET_RUN_APP_NO_RECORD=1
+                  do not record the host's SSH key with the daemon. Normally,
+                  when tcp/22 on the chosen address answered, a background
+                  `net-lookup --record-key --keyname HOST ADDR` keyscans it
+                  and stores the key against the name (a write to the
+                  daemon's database). For tests, and for privacy.
+  NET_RUN_APP_HOP_MUX=0|1
+                  through a jump host without (0) or with (1) one shared
+                  control master. Unset: guessed, none on Cygwin, MSYS2 and
+                  Windows' OpenSSH, whose ssh cannot carry channels through
+                  one; each connection then logs in to the jump itself.
+  NET_VNC_VIEWER  net-vnc: the viewer to run (default: remmina if
+                  installed, else vncviewer)
+USAGE
+}
+
+1;

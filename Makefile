@@ -54,10 +54,10 @@ UNITS = net-mgr.service net-dns.service net-mgr-relay.service net-bitchat-bridge
 MAN1S = net-alias.1 net-chat.1 net-connect.1 net-diag.1 net-discover.1 net-fix.1 \
         net-gen-dnsmasq.1 net-import-dhcp.1 net-import-dnsmasq.1 \
         net-import-ssh-forwards.1 net-name.1 net-ping.1 \
-        net-poll-ap.1 net-report.1 net-reserve.1 net-roam.1 net-router.1 net-scan.1 \
+        net-poll-ap.1 net-report.1 net-reserve.1 net-roam.1 net-router.1 net-run-app.1 net-scan.1 \
         net-show.1 net-suspend.1 net-tp-scan.1 net-var.1 net-vpn.1 net-watch.1 net-whoami.1
 MAN7S = net-mgr.7
-LIBS  = NetMgr/Where.pm NetMgr/Protocol.pm NetMgr/Addr.pm NetMgr/Vlan.pm NetMgr/Wg.pm NetMgr/Vpn.pm NetMgr/Wol.pm NetMgr/WhoAmI.pm NetMgr/Tunnel.pm NetMgr/Ddns.pm NetMgr/Secret.pm NetMgr/HE.pm NetMgr/Config.pm NetMgr/DB.pm \
+LIBS  = NetMgr/Where.pm NetMgr/Protocol.pm NetMgr/Addr.pm NetMgr/Vlan.pm NetMgr/Wg.pm NetMgr/Vpn.pm NetMgr/Wol.pm NetMgr/Rank.pm NetMgr/LocalNet.pm NetMgr/Reach.pm NetMgr/WhoAmI.pm NetMgr/Tunnel.pm NetMgr/Ddns.pm NetMgr/Secret.pm NetMgr/HE.pm NetMgr/Config.pm NetMgr/DB.pm \
         NetMgr/Manager.pm NetMgr/Client.pm NetMgr/Multi.pm NetMgr/Mesh.pm \
         NetMgr/Election.pm NetMgr/AutoDiscover.pm NetMgr/Resolver.pm \
         NetMgr/Relay.pm NetMgr/Vendor.pm NetMgr/Subnets.pm \
@@ -289,6 +289,9 @@ install: .version
 	@for f in $(MAN1S); do \
 	  echo "  man/$$f → $(DESTDIR)$(MANDIR)/man1/$$f"; \
 	  $(INSTALL) -m 644 man/$$f $(DESTDIR)$(MANDIR)/man1/$$f; \
+	done
+	@for l in $(RUN_APP_LINKS); do \
+	  ln -sf net-run-app.1 $(DESTDIR)$(MANDIR)/man1/$$l.1; \
 	done
 	@for f in $(MAN7S); do \
 	  echo "  man/$$f → $(DESTDIR)$(MANDIR)/man7/$$f"; \
@@ -826,6 +829,7 @@ uninstall:
 	@for f in $(UNITS); do rm -fv $(DESTDIR)$(UNITDIR)/$$f; done
 	@for f in $(SLEEPHOOKS); do rm -fv $(DESTDIR)$(SLEEPDIR)/$$f; done
 	@for f in $(MAN1S); do rm -fv $(DESTDIR)$(MANDIR)/man1/$$f; done
+	@for l in $(RUN_APP_LINKS); do rm -fv $(DESTDIR)$(MANDIR)/man1/$$l.1; done
 	@for f in $(MAN7S); do rm -fv $(DESTDIR)$(MANDIR)/man7/$$f; done
 	@rm -fv $(DESTDIR)$(CGIDIR)/net-mgr-web.cgi 2>/dev/null || true
 	@rm -fv $(DESTDIR)$(APACHE_CONF_DIR)/net-mgr.conf 2>/dev/null || true

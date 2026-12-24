@@ -1,0 +1,314 @@
+.TH NET-RUN-APP 1 "2026-12-23" "net-mgr" "User Commands"
+.SH NAME
+net-run-app, net-ssh, net-sftp, net-scp, net-rsync, net-mosh, net-vnc \- run an app against the address of a host that answers from here, directly or through a jump host
+.SH SYNOPSIS
+.B net-ssh
+.RI [ net-run-app\ options ]
+.RI [ ssh\ arguments\ with\ [user@]host ]
+.br
+.B net-sftp
+|
+.B net-scp
+|
+.B net-rsync
+|
+.B net-mosh
+.RI [ net-run-app\ options ]
+.RI [ app\ arguments ]
+.br
+.B net-vnc
+.RI [ net-run-app\ options ]
+.RI [ vncviewer\ arguments\ with\ host[:N|::PORT] ]
+.br
+.B net-vnc \-\-x11vnc
+.RB [ \-\-scale
+.IR F ]
+.IB [user@]host : N
+.RI [ ssh\ options ]
+.SH DESCRIPTION
+Each link is a symlink to
+.BR net-run-app ,
+which picks the app by its own name, finds the host token in the app's
+arguments, replaces it with the best address of that host that answers
+from here, and runs the app.
+.PP
+Every address net-mgr knows for the name comes from one
+.B net-lookup \-\-exact
+.I HOST
+.B \-\-legs \-\-tsv
+call, ranked on what the fleet knows (identity first, then liveness, then
+path).
+Only this machine knows what it can reach, so every candidate then gets a
+TCP connect to the port the app will use, all at once, and the
+best-ranked one that opens wins.
+When that is not rank 1, one line on stderr says so.
+A name net-mgr does not know goes to the app unchanged (so DNS still
+works for it); an address is never looked up.
+.PP
+For the ssh-based apps the alias's
+.BR Port ,
+.B ProxyJump
+and
+.B ProxyCommand
+from
+.BR ssh_config (5)
+travel with the rewritten address (as
+.B \-o
+options; inside rsync's
+.B \-e
+and mosh's
+.BR \-\-ssh ;
+mosh takes Port only), and each candidate is probed the way the app will
+reach it (by
+.BR "ssh \-G" " ADDRESS" ),
+so a Host block that matches the address counts.
+An address reached through a proxy is used unprobed, in rank order.
+.SH JUMP HOSTS
+When a host net-mgr knows answers on none of its addresses from here \(em
+a laptop on Wi-Fi behind client isolation, or one that cannot route to the
+wired VLAN \(em the session goes through a jump host instead, a machine
+that reaches the host's networks.
+The jump hosts are, in this order of precedence:
+.IP \(bu 2
+.B \-\-via
+.IR HOST [, HOST ...]
+(which also skips the direct probe);
+.IP \(bu 2
+.B via =
+.IR HOST [, HOST ...]
+in
+.IR ~/.net-run-app.conf ,
+in the link's own section (e.g.
+.BR [net-vnc] ),
+else in
+.BR [default] ,
+else at the top level;
+.B via = none
+turns the fallback off;
+.IP \(bu 2
+otherwise the cluster master that the daemon which answered the lookup
+names in its STATUS
+.RB ( cluster_master ,
+or its own name when it is the master).
+A follower that names no master gives no default.
+.PP
+The target itself and this machine are never used as jump hosts.
+Several are tried in order until one works.
+.PP
+A jump host is looked up and probed like any host, on its own ssh port
+.RB ( "ssh \-G" " JUMP" ).
+Then ONE control master is opened to it:
+.PP
+.RS
+.nf
+ssh \-fNM \-S SOCKET \-o ControlPersist=60 \-o ServerAliveInterval=15
+    \-o ServerAliveCountMax=3 \-o ConnectTimeout=5 [\-o BatchMode=yes]
+    \-o ClearAllForwardings=yes \-o ForwardAgent=no \-o ForwardX11=no
+    \-o Tunnel=no \-o PermitLocalCommand=no
+    \-o HostName=ADDRESS [\-o HostKeyAlias=JUMP] JUMP
+.fi
+.RE
+.PP
+by the jump's own name, so the user's ssh_config for it (User, Port,
+IdentityFile) applies, at the address that answered \(em but none of the
+forwards, tunnels, agent or X11 forwarding, or local commands its Host
+block may set: those belong to the user's own sessions, and the master
+would otherwise hold them for the whole hop (or fail on one that is taken).
+Its host key is checked under its name, unless known_hosts holds it only
+under that address (as net-ssh, which connects by address, records it).
+SOCKET is in a private 0700 directory
+.RI ( $XDG_RUNTIME_DIR/net-run-app ,
+.IR ~/.cache/net-mgr/hop ,
+or
+.IR /tmp/net-run-app-UID ).
+.B BatchMode=yes
+is set unless stdin is a terminal, so a script never hangs on a password
+or passphrase prompt; on a terminal ssh may ask, and a line naming the jump
+host comes first, so its password prompt is not taken for the target's.
+.PP
+The target's candidates are then tried at once through that master, one
+.B ssh \-S
+.I SOCKET
+.B \-W
+.IB ADDR : PORT
+.I JUMP
+channel each.
+A channel counts as open when the master reports the jump's connect done
+(or the server's banner arrives); the best-ranked open one wins, after a
+short grace for better-ranked ones still pending, and the rest are
+killed.
+One line on stderr says
+.IP
+.IB link ": " host ": no direct path from here; going through " jump " to " ip
+.PP
+and the app goes through the same master:
+.TP
+.BR ssh ", " sftp ", " scp
+.B \-o
+.BI "ProxyCommand=ssh \-S " SOCKET " \-o ControlMaster=no \-o HostName=" ADDRESS
+.BI "\-W '[%h]:%p' " JUMP
+(bracketed, as ssh's own ProxyJump does, so an IPv6 end works).
+.TP
+.B rsync
+the same ProxyCommand inside a new
+.B \-\-rsh=
+(added to the user's own
+.BR \-e ).
+.TP
+.B vnc
+a local port forwarded by the master
+.RB ( "ssh \-F /dev/null \-S " SOCKET " \-O forward \-L 127.0.0.1:" PORT : ADDR : VNCPORT ;
+the request reads no ssh_config, which would send that Host block's own
+forwards along),
+the viewer (any, remmina included) pointed at
+.BR 127.0.0.1:: PORT .
+.TP
+.B \-\-x11vnc
+its ssh session and tunnel get the ProxyCommand.
+.PP
+The master, and with it a forward, exits 60 seconds after its last
+channel closes (and 60 seconds after setup when nothing uses it).
+.PP
+.B mosh
+(it needs a direct UDP path) and rsync's daemon protocol
+.RB ( host::module ,
+.BR rsync:// )
+cannot go through a jump host; they say so and exit 255.
+scp or rsync with one remote end reachable directly and another only
+through the jump host cannot be expressed in one command line either, and
+is refused; an end that is not looked up (an address,
+.BR localhost ,
+a name net-mgr does not know) counts as direct.
+.PP
+Going through a jump host needs an ssh login there that works from here:
+the user's key on the jump host (or, on a terminal, a password).
+When the master cannot be opened, that is said, with the reason (e.g.
+.BR "Permission denied (publickey)" ),
+next to the candidate table, and the run exits 255.
+No host key is recorded for an address reached through a jump host.
+.SS Without connection sharing
+Cygwin's and MSYS2's ssh can open a control master but cannot pass it a
+channel's stdin and stdout (no descriptor passing), and Windows' own OpenSSH
+has no ControlMaster at all.
+There (guessed from the platform and
+.BR "ssh \-V" ,
+or set with
+.BR NET_RUN_APP_HOP_MUX ),
+and whenever the probes show that a master carries no channels
+.RB ( "send fds failed" ),
+no master is used, and every connection logs in to the jump host itself,
+as
+.B ssh \-J
+does:
+.IP \(bu 2
+each probe is
+.B ssh \-o BatchMode=yes \-o ControlMaster=no \-o ControlPath=none
+.BI \-W " ADDR" : PORT
+.IR JUMP ;
+the banner is the open verdict.
+Rank 1 goes alone until it is logged in, so a jump host that refuses the
+key sees one failed login, not one per candidate.
+Off a terminal that ends the run (exit 255, with what it needs); on a
+terminal rank 1 is used unprobed, and the app's own ssh asks for the jump
+host's login.
+The budget is
+.B \-\-probe\-ms
++ 3000.
+.IP \(bu 2
+ssh, sftp, scp, rsync and \-\-x11vnc get
+.BI "ProxyCommand=ssh [\-o BatchMode=yes] \-o ControlMaster=no \-o ControlPath=none ... \-W '[%h]:%p' " JUMP
+(BatchMode off a terminal).
+.IP \(bu 2
+the VNC viewer gets a forward of its own,
+.B ssh \-f \-o ExitOnForwardFailure=yes \-L 127.0.0.1:\c
+.IB PORT : ADDR : VNCPORT
+.I JUMP
+.BR "sleep 60" ,
+which ends once the viewer has gone (vncviewer
+.BR \-via 's
+way). Any forwards the jump's Host block sets come up with it here.
+.SH OPTIONS
+Taken only from the front of the arguments, by exact name; the first
+argument that is not one of these ends the scan and goes to the app.
+.TP
+.BI \-\-server " NAME" "\fR | \fP" \-\-listen " HOST:PORT"
+the net-mgr daemon that resolves the name (forwarded to
+.BR net-lookup ).
+.TP
+.B \-\-list
+print every candidate (rank, address, liveness, probe result, names) to
+stderr and, when it would go through a jump host, that host's candidates,
+its control master and the probes through it; run nothing, record
+nothing.
+The master is closed again afterwards.
+.TP
+.BI \-\-ip " ADDR"
+use ADDR: no lookup, no probe (with
+.BR \-\-via :
+ADDR through the jump host, probed through it).
+.TP
+.B \-\-no\-probe
+use net-lookup's rank 1 without probing.
+.TP
+.BI \-\-probe\-ms " N"
+connect timeout per address in milliseconds (default 1500; through a
+jump host N + 1000, or N + 3000 without connection sharing).
+.TP
+.BI \-\-via " HOST\fR[,\fPHOST\fR...]"
+go through this jump host
+.RI ([ user @] host ),
+without trying the target directly.
+Repeatable.
+.TP
+.B \-\-no\-via
+never go through a jump host.
+.TP
+.B \-\-rescan
+Cygwin: forget the saved Windows viewer and look again.
+.TP
+.B \-\-x11vnc
+net-vnc: start x11vnc on display N over ssh and connect the viewer
+through a tunnel.
+.TP
+.B \-\-help
+usage.
+.SH FILES
+.TP
+.I ~/.net-run-app.conf
+INI style: per-link sections
+.RB ( [net-ssh] ", " [net-vnc] ", ...),"
+.B [default]
+and keys before any section.
+.B cmd =
+is the Cygwin viewer launcher (with
+.BR %HOST% );
+.B via =
+the jump hosts.
+.B #
+starts a comment.
+.SH ENVIRONMENT
+.TP
+.B NET_RUN_APP_NO_RECORD=1
+do not record the host's SSH key with the daemon (normally, when tcp/22
+on the chosen address answered directly, a background
+.B net-lookup \-\-record-key
+stores it against the name).
+.TP
+.BR NET_RUN_APP_HOP_MUX= 0 | 1
+0: go through a jump host without a control master (see
+.BR "Without connection sharing" );
+1: with one. Unset, it is guessed: none on Cygwin, MSYS2 and Windows'
+OpenSSH.
+.TP
+.B NET_VNC_VIEWER
+net-vnc: the viewer to run (default: remmina if installed, else
+vncviewer).
+.SH EXIT STATUS
+The app's own, or: 255 when the name is known but nothing answered,
+directly or through a jump host (or the connection cannot hop); 2 for a
+usage error.
+.SH SEE ALSO
+.BR net-lookup (1),
+.BR ssh (1),
+.BR ssh_config (5),
+.BR net-mgr (7)

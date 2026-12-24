@@ -1,10 +1,10 @@
 #!/usr/bin/perl
-# net-lookup — regex name → best IP, picked from this caller's POV;
-# also reverse: if the argument parses as an IPv4 or IPv6 address,
-# returns the host's name(s).
+# net-lookup — name → best IP, picked from this caller's POV; also reverse: if
+# the argument parses as an IPv4 or IPv6 address, returns the host's name(s).
 #
 # Usage:
-#   net-lookup [--all] [--mac] [--family v4|v6] [--listen HOST:PORT|--server NAME] <name-regex|IP>
+#   net-lookup [--all] [--mac] [--family v4|v6|any] [--listen HOST:PORT|--server NAME] <name-regex|IP>
+#   net-lookup --exact NAME [--legs] [--tsv] [...]
 #
 # --mac appends the MAC as a second tab-separated field. Forward, that is the
 # MAC the chosen address sits on; reverse, it is the MAC(s) the name was
@@ -16,7 +16,15 @@
 # nas3-up, nas3-down, nas3-dwn2. As a convenience, '=' anywhere in
 # the pattern is rewritten to '.*' before compilation, so 'clevo='
 # behaves like 'clevo.*' without needing shell quoting. Names searched:
-# machines.primary_name, friendly_names, hostnames, aliases.
+# machines.primary_name, friendly_names, hostnames, aliases, reservation
+# names, and the host part of an address's "<host>:self" source.
+#
+# --exact NAME matches literally instead: case-insensitive, no regex and no '='
+# rewrite, and NAME.<domain> counts as the same name (DHCP clients register
+# FQDNs). --legs adds the host's other interfaces, named NAME-<suffix> by this
+# fleet's convention (lenny-air for lenny, nas3-up for nas3); the hyphen is
+# required, so NighthawkX6-1 is not a leg of Nighthawk. net-run-app (net-ssh,
+# net-vnc, ...) asks `--exact H --legs --tsv` and probes the candidates itself.
 #
 # Reverse (IP → name): when the argument is a valid v4 or v6 address,
 # net-lookup looks it up in the addresses table, follows the MAC into
@@ -25,14 +33,26 @@
 # inferred from the input. Paper-only addresses are honored on
 # reverse — the user typed the IP explicitly.
 #
-# Candidates are ranked on IDENTITY first, then on path quality — because a
-# fast route to the wrong machine is still the wrong machine. Identity tiers:
+# Candidates are ranked by NetMgr::Rank (the order is documented there):
+# IDENTITY first, judged per machine, then whether the address is inside the
+# fleet's subnets at all, then liveness, then path quality — because a fast
+# route to the wrong machine is still the wrong machine. Identity tiers:
 #   2  the address sits on a MAC that a DHCP RESERVATION binds to a name the
-#      query matched. A reservation is the only name→hardware binding an
-#      operator wrote down deliberately, so it is resolved directly, without
-#      going through machine correlation at all.
+#      query matched (or a leg of it) — the only name→hardware binding an
+#      operator wrote down deliberately — or the host itself reported the
+#      address ("<name>:self") within the last day and it is inside a fleet
+#      subnet (a container bridge or a WAN address vouches for nothing).
 #   1  the address sits on a permanent (universally-administered) MAC.
 #   0  the address sits on a randomised, locally-administered MAC.
+# A machine ranks on the best tier of its IDENTITY candidates — those of
+# tier 2 and those on its own NICs by more than correlation: reserved under
+# the name, a leg of it or one of the machine's own names, or reported by the
+# machine itself — so within the right machine its live NIC beats its dead
+# reserved one, while a MAC that correlation alone put on the record (an
+# unreserved device, a roaming dongle) stands on its own tier. A candidate's
+# own tier is no key below that: among the machine's identity NICs liveness
+# and then path decide. This host's own addresses are left out unless the
+# query names this host.
 # That ordering matters because the name index is otherwise only as good as
 # what devices claim over DHCP, and those claims demonstrably collide: one
 # hostname can end up bound to several machines (a shared factory default like
@@ -40,20 +60,29 @@
 # randomisation means a WiFi client's address identifies it only until it
 # decides otherwise. `net-name conflicts` lists names that are ambiguous.
 #
+# Liveness is the DAEMON's judgement of last_observed (live ≤ 15 min, recent
+# ≤ 24 h, stale ≤ 7 d, else dead), taken from `last_observed > ago(N)`
+# snapshots so it is computed in the daemon's own timezone. A lease row's
+# liveness comes from its expiry, when that is plausible, and is never 'live'.
+#
 # Within a tier, each candidate IP is scored on path quality from this host:
-#   +4  same /24 as one of our interface addresses (direct L2)
+#   +4  inside one of our own non-virtual networks (direct L2; not a
+#       container bridge or host-only adapter, and not our own address)
 #   +2  the address is on a wired (ethernet) interface
-#   +1  kernel-reachable (a route exists, even if via default)
+#   +1  kernel-reachable (a route exists, even if via default; when this host
+#       cannot tell, every address gets it)
 #   +1  IP falls inside an alias's prefer_subnet_cidr (the user's
 #       explicit hint)
-# Ties are broken by min observed RTT (lower wins) then dotted quad.
 # So the typical "wired same-/24" address at 7 beats a wifi same-/24
-# address at 5; both beat a far-side wired at 3.
+# address at 5; both beat a far-side wired at 3. Then exact names before
+# legs, then the newest observation, then min RTT, then the address itself.
 #
 # Default output is the single best IP. --all prints every matching
-# IP, highest-scored first, deduplicated.
+# IP, best first, deduplicated. --tsv prints every candidate with its fields.
 #
-# Exit codes: 0 = at least one match · 1 = no match · 2 = bad args.
+# Exit codes: 0 = at least one match · 1 = no match · 2 = bad args ·
+# 3 = the name is known but has no usable address (gone, or now another
+# machine's).
 
 use strict;
 use warnings;
@@ -61,11 +90,15 @@ use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Getopt::Long qw(:config no_ignore_case bundling);
 use Socket qw(inet_pton inet_ntop AF_INET AF_INET6);
-use Time::Local qw(timegm);
 use IPC::Open2 qw(open2);
 
 use NetMgr::Client;
 use NetMgr::Config;
+use NetMgr::Protocol qw(parse_line);
+use Sys::Hostname ();
+use NetMgr::LocalNet qw(local_nets route_src route_known ping_cmd parse_ping_ms);
+use NetMgr::Rank qw(name_matcher name_hits tier_map candidates rank path_score
+                    expires_ceiling printable tsv_header tsv_row @TIER_SECONDS);
 
 my $listen;
 my $server;
@@ -80,6 +113,9 @@ my $verbose;
 my $probe;
 my $record_key;
 my $keyname;
+my $exact;
+my $legs;
+my $tsv;
 my $help;
 GetOptions(
     'listen=s'      => \$listen,
@@ -95,9 +131,14 @@ GetOptions(
     'probe'         => \$probe,
     'record-key'    => \$record_key,
     'keyname=s'     => \$keyname,
+    'exact=s'       => \$exact,
+    'legs'          => \$legs,
+    'tsv'           => \$tsv,
     'help|h'        => \$help,
 ) or usage(2);
 usage(0) if $help;
+usage(2) unless $family =~ /^(?:v4|v6|any)$/;
+$all = 1 if $tsv;
 
 # Server resolution: --listen pins one daemon, --server names a [servers]
 # entry (also pinned). Bare invocation falls through to NetMgr::Client's
@@ -118,45 +159,39 @@ if ($record_key) {
     exit(_record_host_keys($ARGV[0], $keyname, undef) ? 0 : 1);
 }
 
-usage(2) if @ARGV != 1;
-
-my $pattern = $ARGV[0];
-
-# If the argument parses as a v4 or v6 address, switch to the reverse
-# branch: addresses → interfaces → machines → name(s). Returns and
-# exits from inside; never falls through.
-if (my ($fam, $canon) = _parse_ip($pattern)) {
-    do_reverse($fam, $canon);
+# --exact NAME carries the name itself; otherwise it is the one positional.
+if (defined $exact) {
+    usage(2) if @ARGV || !length $exact;
+} else {
+    usage(2) if @ARGV != 1;
 }
 
-# MAC address — interfaces table lookup. Returns the addresses
-# owned by that MAC (one per line), with --verbose appending the
-# resolved host name(s) just like the regex path does.
-if (my $mac = _parse_mac($pattern)) {
-    do_mac($mac);
+my $pattern = $exact // $ARGV[0];
+
+# --exact is literal: a NAME that happens to look like an address or a MAC is
+# still a name. Without it, an address switches to the reverse branch
+# (addresses → interfaces → machines → name(s)) and a MAC to the interfaces
+# lookup; both return and exit from inside, never falling through.
+if (!defined $exact) {
+    if (my ($fam, $canon) = _parse_ip($pattern)) {
+        do_reverse($fam, $canon);
+    }
+    if (my $mac = _parse_mac($pattern)) {
+        do_mac($mac);
+    }
 }
 
-# Shorthand: '=' in the pattern stands in for '.*'. Lets the common
+# Shorthand: '=' in a regex pattern stands in for '.*'. Lets the common
 # prefix-match case ('clevo=' for 'clevo.*') skip the shell-quoting
 # you'd otherwise need around '.*'. '=' isn't a regex metacharacter
 # so the substitution is unambiguous.
-(my $rx_src = $pattern) =~ s/=/.*/g;
-my $rx = eval { qr/^(?:$rx_src)$/ };
-die "bad regex '$pattern': $@\n" if $@;
-
-# --- caller's local /24s --------------------------------------------
-my @local_nets;     # list of [net_int, mask_int]
-for my $line (`ip -br -4 addr show 2>/dev/null`) {
-    chomp $line;
-    my ($iface, undef, @addrs) = split ' ', $line;
-    next if !$iface || $iface eq 'lo';
-    for my $a (@addrs) {
-        next unless $a =~ m{^(\d+\.\d+\.\d+\.\d+)/(\d+)$};
-        my ($ip, $pl) = ($1, $2);
-        my $ipi = _ip2int($ip) // next;
-        my $m   = $pl == 0 ? 0 : ((0xffffffff << (32 - $pl)) & 0xffffffff);
-        push @local_nets, [ $ipi & $m, $m ];
-    }
+my $match;
+if (defined $exact) {
+    $match = name_matcher(exact => $exact, legs => $legs);
+} else {
+    (my $rx_src = $pattern) =~ s/=/.*/g;
+    $match = eval { name_matcher(regex => $rx_src, legs => $legs) };
+    die "bad regex '$pattern': $@\n" if $@;
 }
 
 # --- snapshot the tables we need ------------------------------------
@@ -170,265 +205,173 @@ my $cli = defined $listen
                           timeout => 5);
 $listen //= $cli->{listen};
 $cli->hello(consumer => "net-lookup.$$");
-my $machines  = $cli->snapshot(1, 'machines');
-my $hostnames = $cli->snapshot(2, 'hostnames');
-my $friendly  = $cli->snapshot(3, 'friendly_names');
-my $aliases   = $cli->snapshot(4, 'aliases');
-my $ifaces    = $cli->snapshot(5, 'interfaces');
+# Every snapshot goes out in one batch and the replies are read back in order
+# (_snapshots), so the daemon works through them back to back instead of
+# waiting a round trip for each. This lookup takes a dozen of them.
+#
 # Skip addresses that net-mgr has only ever heard about from
 # dhcp.master / config imports (last_observed IS NULL). Those are
 # "paper-only" entries — the IP exists in config but no producer has
 # ever actually seen the device respond on it, so they're usually
 # stale. --include-stale brings them back into the candidate pool.
-my $where = "family = '$family'"
-          . ($include_stale ? '' : ' AND last_observed IS NOT NULL');
-my $addresses = $cli->snapshot(6, 'addresses', where => $where);
-# DHCP reservations are the one NAME->MAC binding a human wrote down on purpose.
-# Everything else in the name index is inferred: hostnames are whatever a device
-# claimed over DHCP, and those demonstrably bleed between devices — a single name
-# can end up bound to several machines, so a lookup may match a machine that
-# merely inherited the name from a recycled address. A reservation names a
-# specific permanent MAC, so resolving name -> reserved MAC -> address skips the
-# correlation layer altogether.
-my $reservations = eval { $cli->snapshot(7, 'dhcp_reservations') } || [];
-# Current DHCP leases. For a device that takes its address from DHCP this is the
-# freshest MAC->IP binding we hold, and it is keyed by MAC, so it stays correct
-# across the address changes that make DNS unreliable here. The addresses table
-# can lag it badly: 192.168.15.179 was still recorded against Patio-PC's MAC
-# from 73 days earlier while u32u was actually answering on it, which is exactly
-# how a name lookup ends up pointing at the wrong machine.
-my $leases = eval { $cli->snapshot(8, 'dhcp_leases') } || [];
-$cli->bye;
+my $fam_where = $family eq 'any' ? '' : "family = '$family'";
+my $where = join ' AND ', grep { length }
+            $fam_where, ($include_stale ? '' : 'last_observed IS NOT NULL');
+my %model;
+@model{qw(machines hostnames friendly_names aliases interfaces addresses
+          dhcp_reservations dhcp_leases)} = _snapshots($cli,
+    [ 1, 'machines' ],
+    [ 2, 'hostnames' ],
+    [ 3, 'friendly_names' ],
+    [ 4, 'aliases' ],
+    [ 5, 'interfaces' ],
+    [ 6, 'addresses', $where ],
+    # DHCP reservations are the one NAME->MAC binding a human wrote down on
+    # purpose. Everything else in the name index is inferred: hostnames are
+    # whatever a device claimed over DHCP, and those demonstrably bleed between
+    # devices — a single name can end up bound to several machines, so a lookup
+    # may match a machine that merely inherited the name from a recycled
+    # address. A reservation names a specific permanent MAC, so resolving name
+    # -> reserved MAC -> address skips the correlation layer altogether.
+    [ 7, 'dhcp_reservations' ],
+    # Current DHCP leases. For a device that takes its address from DHCP this
+    # is the freshest MAC->IP binding we hold, and it is keyed by MAC, so it
+    # stays correct across the address changes that make DNS unreliable here.
+    # The addresses table can lag it badly: 192.168.15.179 was still recorded
+    # against Patio-PC's MAC from 73 days earlier while u32u was actually
+    # answering on it, which is exactly how a name lookup ends up pointing at
+    # the wrong machine.
+    [ 8, 'dhcp_leases' ],
+);
+for my $t (qw(machines hostnames friendly_names aliases interfaces addresses)) {
+    die "net-lookup: snapshot $t failed\n" unless $model{$t};
+}
+$model{$_} ||= [] for qw(dhcp_reservations dhcp_leases);   # optional tables
 
-# --- index ----------------------------------------------------------
-my %name2mids;        # name → arrayref of machine_id
-my %alias_pref;       # alias name → prefer_subnet_cidr (when set)
+my %cand_opt = (
+    match         => $match,
+    family        => $family,
+    include_stale => $include_stale,
+    expires_max   => expires_ceiling(),
+);
 
-for my $m (@$machines) {
-    push @{ $name2mids{ $m->{primary_name} } }, $m->{id}
-        if $m->{primary_name};
-}
-for my $f (@$friendly) {
-    push @{ $name2mids{ $f->{name} } }, $f->{machine_id};
-}
-for my $h (@$hostnames) {
-    push @{ $name2mids{ $h->{name} } }, $h->{machine_id};
-}
-for my $a (@$aliases) {
-    push @{ $name2mids{ $a->{name} } }, $a->{machine_id};
-    $alias_pref{ $a->{name} } = $a->{prefer_subnet_cidr}
-        if $a->{prefer_subnet_cidr};
-}
-
-# Reserved name -> MAC(s), and the reverse. These MACs are REGISTERED: an
-# operator bound this name to this hardware, so they outrank anything a device
-# said about itself.
-my %resv_macs_by_name;
-my %is_reserved_mac;
-for my $r (@$reservations) {
-    next unless $r->{mac} && defined $r->{name} && length $r->{name};
-    my $mac = lc $r->{mac};
-    push @{ $resv_macs_by_name{ $r->{name} } }, $mac;
-    $is_reserved_mac{$mac} = 1;
-}
-
-# A MAC is PERMANENT when it is universally administered — i.e. a real
-# OUI-assigned, burned-in address. Bit 1 of the first octet (0x02) is the
-# locally-administered flag, which every MAC-randomising phone, tablet and
-# hypervisor NIC sets. Those addresses are ephemeral by design: the same
-# device comes back tomorrow under a different one, so any name or address
-# learned through them is worth much less than one learned through burned-in
-# hardware. (Bit 0 is the multicast flag; a unicast MAC never sets it.)
-sub _mac_is_permanent {
-    my ($mac) = @_;
-    return 0 unless defined $mac && $mac =~ /^([0-9a-f]{2}):/i;
-    return (hex($1) & 0x02) ? 0 : 1;
-}
-
-# Find machines whose name matches the regex, plus the prefer_subnet_cidr
-# hint when it came in via an alias row. Keep the matched-name list
-# per mid too — --verbose uses it to print "IP\tname1,name2,…".
-my %matched_mids;             # mid => 1
-my %matched_names_by_mid;     # mid => [names]
-my @prefer_cidrs;             # explicit hints from matched aliases
-for my $name (sort keys %name2mids) {
-    next unless $name =~ $rx;
-    for my $mid (@{ $name2mids{$name} }) {
-        $matched_mids{$mid} = 1;
-        push @{ $matched_names_by_mid{$mid} }, $name;
-    }
-    push @prefer_cidrs, $alias_pref{$name} if $alias_pref{$name};
-}
-
-# Match the SAME regex against reserved names. A hit here is authoritative: it
-# came from a registration, not from something a device asserted, so its MACs
-# are resolved directly rather than through machine correlation. This is what
-# makes the lookup survive a machine record that has been polluted by a shared
-# or recycled hostname.
-my %matched_resv_macs;        # mac => the reserved name that matched
-for my $name (sort keys %resv_macs_by_name) {
-    next unless $name =~ $rx;
-    $matched_resv_macs{$_} = $name for @{ $resv_macs_by_name{$name} };
-}
-
-if (!%matched_mids && !%matched_resv_macs) {
+# Nothing by that name: say so before paying for the liveness snapshots.
+if (!name_hits(\%model, $match)) {
+    eval { $cli->bye };
     exit 1;
 }
 
-my %macs_by_mid;
-push @{ $macs_by_mid{ $_->{machine_id} } }, $_->{mac}
-    for grep { defined $_->{machine_id} && $_->{machine_id} } @$ifaces;
-# kind per mac (ethernet / wifi / virtual / unknown). Used in scoring
-# to prefer wired interfaces over wireless.
-my %kind_by_mac = map { lc $_->{mac} => ($_->{kind} // 'unknown') }
-                  grep { $_->{mac} } @$ifaces;
-# Per-address metadata so scoring can consult RTT / loss without
-# refetching. Keyed by the address string.
-my %meta_by_addr;
-my %addrs_by_mac;
-for my $a (@$addresses) {
-    next unless defined $a->{addr} && defined $a->{mac};
-    push @{ $addrs_by_mac{ $a->{mac} } }, $a->{addr};
-    $meta_by_addr{ $a->{addr} } = {
-        mac           => lc $a->{mac},
-        min_rtt_ms    => $a->{min_rtt_ms},
-        last_rtt_ms   => $a->{last_rtt_ms},
-        loss_pct      => $a->{loss_pct},
-        last_observed => $a->{last_observed},
-    };
-}
-
-# Fold in current DHCP leases as an additional MAC-keyed address source. Only v4
-# (leases are v4), and only when the lease's own MAC does not already have that
-# address recorded, so real observation metadata (RTT, loss) is never overwritten
-# by a lease row that carries none. A lease is not proof the device answers —
-# scoring and --verify still apply — but it IS the binding DHCP made most
-# recently, and without it a device whose addresses row has gone stale is
-# unreachable by name even though the fleet knows exactly where it is.
-if ($family eq 'v4') {
-    # ONLY each MAC's most recent lease. dhcp_leases is keyed (mac, ip), so it
-    # retains every address a MAC has ever been given — on this fleet a single
-    # MAC accumulates a dozen of them. Feeding all of those in makes one name
-    # resolve to a fistful of addresses, most long since reassigned to other
-    # devices (a lookup for a garden sensor came back with the IP camera's
-    # address). A DHCP client holds exactly one lease at a time; the newest row
-    # is it.
-    my %newest;
-    for my $l (@$leases) {
-        next unless $l->{mac} && $l->{ip};
-        my $mac = lc $l->{mac};
-        my $ls  = $l->{last_seen} // '';
-        $newest{$mac} = { ip => $l->{ip}, last_seen => $ls }
-            if !$newest{$mac} || $ls gt $newest{$mac}{last_seen};
-    }
-    # An address belongs to ONE MAC at a time, so let the freshest claim win.
-    # Without this a lease that some MAC held months ago still resolves, and the
-    # name attached to it comes back pointing at whatever device holds that
-    # address today — a lookup for one garden sensor returned the laptop's
-    # current address purely because the sensor once had it. Compare each lease
-    # against every other claim on the same IP, from observations as well as
-    # other leases, and keep only the newest.
-    my %claim;      # ip => { mac, when }
-    for my $a (@$addresses) {
-        next unless defined $a->{addr} && defined $a->{mac};
-        my $when = $a->{last_observed} // '';
-        $claim{ $a->{addr} } = { mac => lc $a->{mac}, when => $when }
-            if !$claim{ $a->{addr} } || $when gt $claim{ $a->{addr} }{when};
-    }
-    for my $mac (keys %newest) {
-        my ($ip, $ls) = @{ $newest{$mac} }{qw(ip last_seen)};
-        $claim{$ip} = { mac => $mac, when => ($ls // '') }
-            if !$claim{$ip} || ($ls // '') gt $claim{$ip}{when};
-    }
-    my %have = map { lc($_->{mac} // '') . '|' . ($_->{addr} // '') => 1 } @$addresses;
-    for my $mac (keys %newest) {
-        my ($ip, $ls) = @{ $newest{$mac} }{qw(ip last_seen)};
-        next if $have{ "$mac|$ip" };
-        next unless ($claim{$ip}{mac} // '') eq $mac;   # someone else holds it now
-        push @{ $addrs_by_mac{$mac} }, $ip;
-        $meta_by_addr{$ip} //= { mac => $mac, last_observed => $ls };
-    }
-}
-
-my %seen;
-# [trust, score, rtt_for_tiebreak, ip, mid, last_observed]
-#
-# `trust` answers "is this even the right device?" and is ranked ABOVE `score`,
-# which only answers "how good is the path to it". Getting that order wrong is
-# how a lookup returns a well-connected address belonging to the wrong machine:
-#   2  the address sits on a MAC reserved under a name the query matched —
-#      a registration, the strongest statement of identity we hold
-#   1  the address sits on a permanent (burned-in) MAC
-#   0  the address sits on a randomised, locally-administered MAC, which
-#      identifies the device only until it decides to change it
-my @candidates;
-my $add_cand = sub {
-    my ($mac, $ip, $mid, $trust) = @_;
-    return if $seen{$ip}++;
-    my $score = _score($ip, \@prefer_cidrs, \%kind_by_mac, \%meta_by_addr);
-    my $meta  = $meta_by_addr{$ip} || {};
-    # $mac was already an argument and was being discarded; --mac needs it, and
-    # it is the field that actually identifies the host — the IP is a lease.
-    push @candidates, [ $trust, $score, ($meta->{min_rtt_ms} // 9999),
-                        $ip, $mid, ($meta->{last_observed} // ''), $mac ];
+# --- liveness, judged by the daemon ---------------------------------
+# One snapshot per window. The daemon converts each last_observed with its own
+# timelocal before comparing it to ago(N), so the answer is right whatever
+# timezone this caller is in — which reading the strings back here was not
+# (timegm on a PST fleet aged every observation by 8 h; nothing was ever fresh).
+# Leases: one still running counts as recent, one that ran out in the last
+# week as stale; "< now() + 1 year" keeps out junk expiries, NULL never
+# matches. --verify's own window reuses a tier when it is one. A daemon that
+# cannot evaluate a filter leaves those rows 'dead': ranking still works, on
+# trust and path alone.
+my $aged = sub {
+    my ($col, $secs, @extra) = @_;
+    return join ' AND ', grep { length } @extra, "$col > ago($secs)";
 };
-
-# Registered MACs first — literally, before the name-correlated machines below,
-# so a polluted machine record cannot outrank a reservation.
-for my $mac (sort keys %matched_resv_macs) {
-    my ($mid) = grep { defined } map { $_->{machine_id} }
-                grep { defined $_->{mac} && lc $_->{mac} eq $mac } @$ifaces;
-    $add_cand->($mac, $_, $mid, 2) for @{ $addrs_by_mac{$mac} || [] };
-    push @{ $matched_names_by_mid{$mid} }, $matched_resv_macs{$mac}
-        if defined $mid;
+my $sane = 'expires < now() + ' . (366 * 86400);
+my ($within_tier) = grep { $_->[1] == $within } @TIER_SECONDS;
+my $want_fresh = $verify && !$ping_only && !$within_tier;
+my $sub_id = 9;
+my @tier_req = (
+    (map { [ $sub_id++, 'addresses', $aged->('last_observed', $_->[1], $fam_where) ] }
+         @TIER_SECONDS),
+    [ $sub_id++, 'dhcp_leases', $aged->('expires', 0,      $sane) ],
+    [ $sub_id++, 'dhcp_leases', $aged->('expires', 604800, $sane) ],
+    ($want_fresh
+        ? [ $sub_id++, 'addresses', $aged->('last_observed', $within, $fam_where) ]
+        : ()),
+);
+my @tier_rows = _snapshots($cli, @tier_req);
+# --tsv (net-run-app) also wants the answering daemon's own view of the
+# cluster: its master is the default jump host when nothing answers directly.
+# Only while the stream is known to be in step (the last snapshot answered).
+my $status = ($tsv && defined $tier_rows[-1]) ? eval { $cli->status } : undef;
+$cli->bye;
+if ($verbose && grep { !defined } @tier_rows) {
+    print STDERR "net-lookup: the daemon could not filter by age; "
+               . "ranking without liveness\n";
+}
+$_ ||= [] for @tier_rows;
+my %addr_sets;
+@addr_sets{ map { $_->[0] } @TIER_SECONDS } = @tier_rows[0 .. $#TIER_SECONDS];
+$model{addr_tier}  = tier_map(%addr_sets);
+$model{lease_tier} = tier_map(field  => 'ip',
+                              recent => $tier_rows[@TIER_SECONDS],
+                              stale  => $tier_rows[@TIER_SECONDS + 1]);
+my %fresh;
+if ($verify && !$ping_only) {
+    my $rows = $within_tier ? $addr_sets{ $within_tier->[0] } : $tier_rows[-1];
+    $fresh{ lc($_->{mac} // '') . '|' . ($_->{addr} // '') } = 1 for @$rows;
 }
 
-for my $mid (keys %matched_mids) {
-    for my $mac (@{ $macs_by_mid{$mid} || [] }) {
-        my $trust = $is_reserved_mac{ lc $mac } ? 2
-                  : _mac_is_permanent($mac)     ? 1
-                  :                               0;
-        $add_cand->($mac, $_, $mid, $trust) for @{ $addrs_by_mac{$mac} || [] };
-    }
-}
+# --- path quality from here -----------------------------------------
+# Local networks and routes via NetMgr::LocalNet, which falls back from `ip` to
+# ifconfig to Windows ipconfig and probes routes with a UDP connect, so the +4
+# and +1 mean the same on Cygwin as on Linux. When routing cannot be probed at
+# all, path_score treats every address as routable.
+my @local_nets = local_nets();
+my %route_cache;
+my $route = route_known()
+    ? sub { $route_cache{ $_[0] } //= defined(route_src($_[0])) ? 1 : 0 }
+    : undef;
+$cand_opt{path} = sub {
+    my ($ip, $kind, $prefer) = @_;
+    return path_score($ip, $kind, nets => \@local_nets, route => $route,
+                      prefer => $prefer);
+};
+# The fleet's address plan, as seen from here: the reservations' subnets
+# (NetMgr::Rank adds those) plus the networks this host is really on. Not its
+# virtual ones: an LXC host's lxcbr0 10.0.3.0/24 must not make nas3's lxcbr0
+# 10.0.3.1 look like a way to reach nas3.
+$cand_opt{fleet} = [ map { $_->{cidr} } grep { !$_->{virtual} } @local_nets ];
+# This host's own addresses are no way to reach any OTHER host — a probe or a
+# ping of one answers from here — so they only stay for a query that names
+# this host itself.
+$cand_opt{own}       = [ map { $_->{addr} } grep { defined $_->{addr} } @local_nets ];
+$cand_opt{self_name} = eval { Sys::Hostname::hostname() } // '';
+$cand_opt{own_dropped} = \my @own_dropped;
 
+my @candidates = rank(candidates(\%model, %cand_opt));
+# The name is known but none of its addresses is usable: each is gone, of
+# another family, or now another machine's — or this host's own. Not 1 ("no
+# such name"), so a caller like net-run-app does not hand the name to DNS,
+# which may still point it at that other machine. --tsv still says why.
 if (!@candidates) {
-    exit 1;
+    print _tsv_meta(), "\n" if $tsv;
+    exit 3;
 }
-
-# Sort: score desc, then most-recently-observed first (so a device that moved
-# DHCP lease resolves to its current address, not the stale one with the same
-# score), then RTT asc (fastest path), then IP asc as a deterministic tiebreak.
-# last_observed is ISO "YYYY-MM-DD HH:MM:SS" so string cmp orders it by time.
-@candidates = sort {
-       $b->[0] <=> $a->[0]
-    || $b->[1] <=> $a->[1]
-    || ($b->[5] // '') cmp ($a->[5] // '')
-    || $a->[2] <=> $b->[2]
-    || _ipkey($a->[3]) cmp _ipkey($b->[3])
-} @candidates;
 
 # --verify: keep only IPs confirmed reachable. An address counts as reachable
 # if the fleet observed it within --within seconds (cheap, and authoritative
 # even from a host that can't reach it) OR it answers a live 1 s ping (catches
 # a host that's reachable now but stale in the DB). Freshness is checked first
 # so reachable hosts usually skip the ping. --ping-only forces a live ping for
-# every candidate. Stops at the first responder unless --all is set.
+# every candidate. Stops at the first responder unless --all is set. A lease
+# row is never "observed", so it always has to answer the ping. Note that fresh
+# is not reachable: the fleet seeing an address says nothing about whether THIS
+# host can reach it (net-run-app probes the service port instead).
 my %ping_ms;          # ip -> live RTT (ms) when a verify ping got a reply
 if ($verify) {
     my @alive;
     for my $c (@candidates) {
-        my $ip = $c->[3];
+        my $ip = $c->{ip};
         my ($ok, $rtt);
         if ($ping_only) {
             $rtt = _ping_time($ip);
             $ok  = defined $rtt;
         } else {
-            my $fresh = _fresh($ip);
+            my $is_fresh = !$c->{lease} && $fresh{ lc($c->{mac} // '') . "|$ip" };
             # Ping to confirm reachability when stale, and always under
             # --verbose so we can report the time even for fresh hosts.
-            $rtt = _ping_time($ip) if !$fresh || $verbose;
-            $ok  = $fresh || defined $rtt;
+            $rtt = _ping_time($ip) if !$is_fresh || $verbose;
+            $ok  = $is_fresh || defined $rtt;
         }
         next unless $ok;
         $ping_ms{$ip} = $rtt if defined $rtt;
@@ -440,61 +383,98 @@ if ($verify) {
 }
 
 my @to_print = $all ? @candidates : ($candidates[0]);
+if ($tsv) {
+    print tsv_header(), "\n";
+    my $rank = 0;
+    print tsv_row(++$rank, $_), "\n" for @to_print;
+    print _tsv_meta(), "\n";
+    exit 0;
+}
 for my $c (@to_print) {
     if ($verbose) {
-        my %seen_name;
-        my @names = grep { !$seen_name{$_}++ }
-                    @{ $matched_names_by_mid{ $c->[4] } || [] };
-        my $line = sprintf "%s\t%s", $c->[3], join(',', @names);
+        my $line = sprintf "%s\t%s", $c->{ip}, printable(join(',', @{ $c->{names} }));
         # --verify --verbose: annotate with the live ping time, or "# fresh"
         # when the address was kept on the fleet's observation, not a reply.
         if ($verify) {
-            my $rtt = $ping_ms{ $c->[3] };
+            my $rtt = $ping_ms{ $c->{ip} };
             $line .= defined $rtt ? sprintf("\t# %s ms", $rtt) : "\t# fresh";
         }
-        $line .= "\t" . ($c->[6] // '-') if $show_mac;
+        $line .= "\t" . ($c->{mac} // '-') if $show_mac;
         print "$line\n";
     } else {
-        print $show_mac ? "$c->[3]\t" . ($c->[6] // '-') . "\n"
-                        : "$c->[3]\n";
+        print $show_mac ? "$c->{ip}\t" . ($c->{mac} // '-') . "\n"
+                        : "$c->{ip}\n";
     }
 }
 exit 0;
 
+# --tsv's last line: "#meta" and key=value fields, tab-separated, about the
+# answer as a whole — the daemon that gave it (daemon=HOST:PORT), that daemon's
+# STATUS view of the cluster (cluster_master, cluster_role, cluster_member;
+# empty when it has none or predates STATUS), and own_dropped (this host's own
+# addresses, left out). A reader that only knows the '#rank' header skips it
+# like any comment. Values are cleared of control characters and blanks.
+sub _tsv_meta {
+    my %kv = (daemon => $listen // '', own_dropped => join(',', @own_dropped));
+    $kv{$_} = $status->{$_} // '' for qw(cluster_master cluster_role cluster_member);
+    return join "\t", '#meta', map {
+        (my $v = printable($kv{$_}) // '') =~ s/\s+/_/g;
+        "$_=$v";
+    } sort keys %kv;
+}
+
 # Live RTT to $ip in ms, or undef if no reply within ~1 s. Forks (no shell)
-# and silences stderr.
+# and silences stderr. The command line and the reply format differ per OS —
+# Windows' ping under Cygwin is `ping -n 1 -w 1000` — so both come from
+# NetMgr::LocalNet, which also rejects VirtualBox NAT's 0.000 ms fakes.
 sub _ping_time {
     my ($ip) = @_;
+    my @cmd = ping_cmd($ip);
     my $pid = open(my $fh, '-|');
     return undef unless defined $pid;
     if ($pid == 0) {
         open STDERR, '>', '/dev/null';
-        exec('ping', '-c', '1', '-W', '1', '-n', $ip);
+        exec(@cmd);
         exit 127;
     }
-    my $rtt;
-    while (my $l = <$fh>) {
-        if ($l =~ /\btime[=<]([\d.]+)\s*ms/) { $rtt = $1 + 0; last }
-    }
+    my $out = do { local $/; <$fh> };
     close $fh;
-    # A 0.000 ms "reply" to a remote IP is a slirp/NAT local fake (the giveaway
-    # is time=0.000, icmp_seq stuck at 0, DUP!), not a real round trip — treat
-    # it as no reply so verify doesn't keep phantom hosts.
-    return ($rtt && $rtt > 0) ? $rtt : undef;
+    return parse_ping_ms($out);
 }
 
 sub _ping_ok { return defined _ping_time($_[0]) }
 
-# True when the daemon last observed $ip responding within --within seconds.
-# last_observed is stored UTC ("YYYY-MM-DD HH:MM:SS[.ffffff]"); a missing or
-# unparseable stamp counts as not-fresh.
-sub _fresh {
-    my ($ip) = @_;
-    my $lo = ($meta_by_addr{$ip} || {})->{last_observed} or return 0;
-    my @t = $lo =~ /^(\d+)-(\d+)-(\d+)[ T](\d+):(\d+):(\d+)/ or return 0;
-    my $epoch = eval { timegm($t[5], $t[4], $t[3], $t[2], $t[1] - 1, $t[0]) };
-    return 0 unless defined $epoch;
-    return (time() - $epoch) <= $within;
+# Several snapshots for the price of one wait: send every SUBSCRIBE, then read
+# the replies back in order — the daemon handles a connection's lines strictly
+# in sequence (Manager::_handle_readable), answering each with ROW* EOS OK, or a
+# lone ERR. Each request is [sub_id, table, where?]; returns one arrayref of
+# rows per request, undef for one the daemon refused or never answered (after a
+# timeout the stream cannot be trusted, so the rest are undef too).
+sub _snapshots {
+    my ($cli, @req) = @_;
+    for my $r (@req) {
+        my ($id, $table, $where) = @$r;
+        $cli->send_line("SUBSCRIBE sub=$id mode=snapshot FROM $table"
+                      . (defined $where && length $where ? " WHERE $where" : ''));
+    }
+    my ($dead, @out);
+    for my $r (@req) {
+        my ($rows, @rows);
+        while (!$dead) {
+            my $line = $cli->recv_line(30);
+            if (!defined $line) { $dead = 1; last }
+            my $cmd = parse_line($line) or next;
+            if    ($cmd->{verb} eq 'ROW') { push @rows, $cmd->{kv} }
+            elsif ($cmd->{verb} eq 'ERR') { last }
+            elsif ($cmd->{verb} eq 'EOS') {
+                $cli->recv_line(30);                # the trailing OK
+                $rows = \@rows;
+                last;
+            }
+        }
+        push @out, $rows;
+    }
+    return @out;
 }
 
 # --probe: when the DB can't reverse-resolve an IP, ask the wire. Get its MAC
@@ -507,7 +487,7 @@ sub _probe_ip {
 
     # MAC via live ARP (only works on the target's own L2 segment), else the
     # MAC the DB already associates with this address.
-    system("ping -c 1 -W 1 -q -n $ip >/dev/null 2>&1");
+    _ping_time($ip);       # portable, no shell; only primes the ARP cache
     my $mac;
     for my $line (`ip neigh show $ip 2>/dev/null`) {
         if ($line =~ /\blladdr\s+([0-9a-f:]{17})/i) { $mac = lc $1; last }
@@ -518,14 +498,14 @@ sub _probe_ip {
 
     if (defined $mac) {
         my @n = _names_for_mac($mac, $ifaces, $machines);
-        if (@n) { print "$_\n" for @n; $hit = 1 }
+        if (@n) { print printable($_), "\n" for @n; $hit = 1 }
     }
 
     # Ask the host its own name over SSH (key auth only, fail fast).
     my $hn = _ssh_hostname($ip);
     print STDERR "probe: ssh hostname="
         . (defined $hn && length $hn ? $hn : '(unreachable / no key auth)') . "\n";
-    if (defined $hn && length $hn) { print "$hn\n"; $hit = 1 }
+    if (defined $hn && length $hn) { print printable($hn), "\n"; $hit = 1 }
 
     # Feed it back so net-mgr correlates the MAC/address (+name when we got one).
     if (defined $mac) {
@@ -557,7 +537,7 @@ sub _probe_ip {
     if ($recorded && !$hit) {
         my $name = _resolve_ip_name($ip);
         if (defined $name && length $name) {
-            print "$name\n";
+            print printable($name), "\n";
             print STDERR "probe: identified $ip as '$name' via its SSH host key\n";
             $hit = 1;
         }
@@ -590,7 +570,7 @@ sub _ssh_hostname {
     my ($ip) = @_;
     my $out = `ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $ip hostname 2>/dev/null`;
     return undef unless defined $out;
-    $out =~ s/\s+//g;
+    $out =~ s/[\s\x00-\x1f\x7f]+//g;    # the remote picks these bytes
     return length $out ? $out : undef;
 }
 
@@ -697,7 +677,7 @@ sub _resolve_ip_name {
             && defined $i->{machine_id} && length $i->{machine_id};
     }
     for my $m (@$machines) {
-        return $m->{primary_name}
+        return printable($m->{primary_name})
             if defined $m->{id} && $mids{ $m->{id} }
             && defined $m->{primary_name} && length $m->{primary_name};
     }
@@ -795,7 +775,7 @@ sub do_mac {
             if defined $row->{name} && length $row->{name}
             && !$seen{$row->{name}}++;
     }
-    my $name_str = join(',', @names);
+    my $name_str = printable(join(',', @names));
     print "$_\t$name_str\n" for @ips;
     exit 0;
 }
@@ -848,7 +828,7 @@ sub do_reverse {
         }
     }
     my %seen;
-    @names = grep { length && !$seen{$_}++ } @names;
+    @names = grep { length && !$seen{$_}++ } map { printable($_) } @names;
 
     if (@names) {
         # On reverse the MAC is what the answer was resolved THROUGH, so it is
@@ -870,107 +850,81 @@ sub do_reverse {
 
 # --- helpers --------------------------------------------------------
 
-sub _ip2int {
-    my ($ip) = @_;
-    return undef unless defined $ip
-                    && $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
-    return ($1 << 24) | ($2 << 16) | ($3 << 8) | $4;
-}
-
 sub _ipkey {
     my $ip = shift // '';
     return '999.999.999.999' unless $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
     return sprintf '%03d.%03d.%03d.%03d', $1, $2, $3, $4;
 }
 
-sub _score {
-    my ($ip, $prefer, $kind_by_mac, $meta_by_addr) = @_;
-    my $ipi = _ip2int($ip);
-    return 0 unless defined $ipi;
-
-    my $score = 0;
-
-    # +4: same /24 as one of our local addresses → direct L2 access.
-    # Strongest signal — same broadcast domain, no router hop.
-    for my $n (@local_nets) {
-        if (($ipi & $n->[1]) == $n->[0]) { $score += 4; last }
-    }
-
-    # +2: address is on a wired (ethernet) interface. Wired beats
-    # WiFi for both throughput and reliability; this preference
-    # matters when a host has both (e.g. nas3-up wired vs nas3-air
-    # wifi, both on the same /24).
-    my $meta = $meta_by_addr->{$ip};
-    if ($meta && $kind_by_mac->{ $meta->{mac} } &&
-        lc($kind_by_mac->{ $meta->{mac} }) eq 'ethernet') {
-        $score += 2;
-    }
-
-    # +1: kernel knows how to route to it (even if not on our /24).
-    # Trumps unreachable but loses to direct.
-    if (_has_route($ip)) {
-        $score += 1;
-    }
-
-    # +1: alias matched and pinned a preferred subnet that contains
-    # this address. Lets `prefer_subnet_cidr` win when explicit.
-    for my $cidr (@$prefer) {
-        next unless $cidr =~ m{^(\d+\.\d+\.\d+\.\d+)/(\d+)$};
-        my $ni = _ip2int($1) // next;
-        my $m  = $2 == 0 ? 0 : ((0xffffffff << (32 - $2)) & 0xffffffff);
-        if (($ipi & $m) == ($ni & $m)) { $score += 1; last }
-    }
-    return $score;
-}
-
-# Best-effort: does the kernel know how to send a packet to $ip ?
-# `ip route get` returns non-zero (and the line 'unreachable …') when
-# there's no route. Cached per process.
-my %_route_cache;
-sub _has_route {
-    my ($ip) = @_;
-    return $_route_cache{$ip} if exists $_route_cache{$ip};
-    my $out = `ip route get $ip 2>&1`;
-    my $rc  = $? >> 8;
-    return $_route_cache{$ip} = ($rc == 0 && $out !~ /unreachable/) ? 1 : 0;
-}
-
 sub usage {
     my ($code) = @_;
     print <<USAGE;
-net-lookup — resolve a regex name to the best IP for this caller, or
+net-lookup — resolve a name to the best IP for this caller, or
             an IP to its host name.
 
 Usage:
   net-lookup [--all] [--verify [--ping-only] [--within SECONDS]]
-             [--include-stale] [--verbose]
-             [--family v4|v6] [--listen HOST:PORT | --server NAME]
-             <name-regex|IP>
+             [--include-stale] [--verbose] [--mac]
+             [--family v4|v6|any] [--listen HOST:PORT | --server NAME]
+             <name-regex|IP|MAC>
+  net-lookup --exact NAME [--legs] [--tsv] [same options]
 
 Forward (name → IP):
   net-lookup nas3                      # exact name
   net-lookup 'nas3(|-.*)'              # nas3, nas3-up, nas3-down, nas3-dwn2
   net-lookup clevo=                    # shorthand for 'clevo.*'
   net-lookup --all 'wndr.*'            # every IP for every wndr-* host
-  net-lookup --verify gateway3=        # keep only reachable (ping on-subnet,
-                                       #   else fleet-observed freshness)
+  net-lookup --verify gateway3=        # keep only reachable (fleet-observed
+                                       #   freshness, else a live ping)
   net-lookup --verbose nas3=           # IP<TAB>matched-name(s), one per line
+  net-lookup --exact lenny --legs      # lenny, lenny.grfx.com, lenny-air, ...
+  net-lookup --exact clevo-lx --legs --tsv   # every candidate, with fields
 
 The pattern is a Perl regex; net-lookup wraps it as ^(?:...)\$ before
 matching against machines.primary_name, friendly_names, hostnames,
-and aliases. As a shorthand, '=' anywhere in the pattern is rewritten
-to '.*' before compilation — handy because '.*' usually needs shell
-quoting.
+aliases, reservation names, and the <host> of "<host>:self" address
+sources. As a shorthand, '=' anywhere in the pattern is rewritten to
+'.*' before compilation — handy because '.*' usually needs shell quoting.
 
-Scoring (highest wins; ties broken by min RTT, then dotted quad):
-  +4  same /24 as one of this host's interfaces (direct L2)
-  +2  the address is on a wired (ethernet) interface
-  +1  kernel-reachable (route exists)
-  +1  IP is inside an alias's prefer_subnet_cidr (when the alias matched)
+--exact NAME matches literally instead: case-insensitive, no regex, no '='
+rewrite; NAME.<domain> counts as NAME. --legs also takes NAME-<suffix>
+(lenny-air for lenny; the hyphen is required, so NighthawkX6-1 is not a
+leg of Nighthawk). Exact names rank before legs of equal trust and liveness.
+
+Ranking (NetMgr::Rank), most significant first:
+  machine   the best trust among the IDENTITY candidates on the same
+            machine (any other candidate: its own trust), where
+            trust 2 = MAC reserved under a name that matched (or a leg), or
+                      an address inside a fleet subnet that the host reported
+                      itself (<name>:self) within 24 h
+            1 = permanent MAC · 0 = randomised MAC
+            and identity = trust 2, or a MAC reserved under the name, a leg
+            of it or one of the machine's own names (gateway3-down on the
+            machine that calls itself gateway3), or the machine's own report
+            of the address (any age) or of another one on that MAC (24 h) —
+            not a MAC that correlation alone put on the machine's record
+  fleet     inside a fleet subnet (a reservation's subnet_cidr, or one of
+            this host's non-virtual networks) before outside every one (a
+            container bridge such as lxcbr0's 10.0.3.1, NAT, a WAN address)
+  liveness  live (fleet saw it ≤ 15 min ago) > recent (≤ 24 h) > stale
+            (≤ 7 d) > dead — judged by the daemon in its own timezone
+  evidence  an observed address before a lease-only one
+  path      +4 inside one of this host's non-virtual networks, +2 wired
+            (ethernet), +1 routable (every address, when that can't be
+            probed here), +1 inside a matched alias's prefer_subnet_cidr
+  then exact name before leg, newest observation, min RTT, the address.
+A lease counts as recent while it runs and stale for a week after it
+expires; a lease with no believable expiry (NULL, 1970) counts as dead,
+and is dropped when any other MAC claims the same address.
+This host's own addresses are not candidates unless the name is this
+host's own (exactly): from here they reach this host, not the one asked
+for. Names are printed with control characters blanked.
 
 By default, paper-only addresses (last_observed IS NULL — known from
-dhcp.master config but never actually seen on the wire) are excluded.
---include-stale brings them back into the pool.
+dhcp.master config but never actually seen on the wire) are excluded,
+and so is an old address that another MAC has been seen on (or leased)
+since — it leads to whichever device holds it now. --include-stale
+brings both back into the pool.
 
 --verify keeps only candidates confirmed reachable: an address is kept
 if the fleet observed it within --within seconds (default 3600 — cheap,
@@ -980,13 +934,28 @@ DB). Freshness is checked first, so reachable hosts usually skip the
 ping. --ping-only forces a live ping for every candidate; --within tunes
 the freshness window. Without --all, --verify stops at the first responder.
 A 0.000 ms reply (a slirp/NAT local fake — DUP!, icmp_seq stuck at 0) is
-not treated as reachable. With --verbose, each verified line is annotated
+not treated as reachable. Under Cygwin the ping is Windows' own
+(ping -n 1 -w 1000). With --verbose, each verified line is annotated
 with the live ping time ("# 2.98 ms"), or "# fresh" when it was kept on
-the fleet's observation rather than a live reply.
+the fleet's observation rather than a live reply. Fresh is not the same
+as reachable from here: net-run-app probes the service port instead.
 
-Default prints one IP. --all prints every match, best-scored first.
+Default prints one IP. --all prints every match, best first.
 --verbose appends a TAB and the matching name(s) (comma-separated
 when one IP matched via several names like primary_name + alias).
+
+--tsv (implies --all) prints a header line and then one line per
+candidate, best first, every field tab-separated and never empty:
+  #rank ip family mac kind trust live score observed source names
+family is v4|v6; mac is lowercase or '-'; kind is the interface kind or
+'-'; trust is 0|1|2; live is live|recent|stale|dead; score is the path
+score; observed is the daemon's raw last_observed or '-'; source is the
+address's source or 'lease'; names are the names that matched. A last
+line "#meta" carries key=value fields about the answer: daemon (the one
+that answered), cluster_master / cluster_role / cluster_member (its
+STATUS; net-run-app's default jump host is that cluster master) and
+own_dropped (this host's own addresses, left out). With exit 3 it is
+the only line, so a caller can tell why nothing is left.
 
 Reverse (IP → name):
   net-lookup 192.168.15.104            # primary_name for that machine
@@ -1020,7 +989,7 @@ MAC (MAC → IP[+name]):
                                         # (mac may be colon-, dash-, or
                                         #  unseparated; case-insensitive)
 
-Exit 0 = found · 1 = no match · 2 = bad args.
+Exit 0 = found · 1 = no match · 2 = bad args · 3 = known name, no usable address.
 USAGE
     exit($code // 0);
 }
