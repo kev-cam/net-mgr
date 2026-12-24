@@ -127,6 +127,11 @@ like($k, qr/^remote=sea-a01.*sea-a02.*$/m, 'other vpn keys untouched');
 like($k, qr/^\[vpn-secrets\]\npassword=\\sp\\\\a\\ns\n\z/m, 'missing section appended, value escaped');
 like($k, qr/^\[ipv4\]\ndns-priority=-50\nmethod=auto$/m, 'ipv4 dns-priority');
 is(NetMgr::Vpn::keyfile_set($k, 'vpn', [ username => 'u123', 'password-flags' => '0' ]), $k, 'idempotent');
+is(NetMgr::Vpn::keyfile_get($k, 'vpn-secrets', 'password'), " p\\a\ns", 'keyfile_get undoes the escaping');
+is(NetMgr::Vpn::keyfile_get($k, 'vpn', 'username'), 'u123', 'keyfile_get: plain value');
+is(NetMgr::Vpn::keyfile_get($k, 'vpn', 'password'), undef, 'keyfile_get: key in another section is not found');
+is(NetMgr::Vpn::keyfile_get("[vpn]\nusername = spaced\n", 'vpn', 'username'), 'spaced',
+   'keyfile_get: blanks around = are not part of the value');
 
 my $m = NetMgr::Vpn::parse_meta("# c\nprovider=namecheap\nlocation=US-New York\n proto = tcp \njunk\n");
 is_deeply($m, { provider => 'namecheap', location => 'US-New York', proto => 'tcp' }, 'parse_meta');

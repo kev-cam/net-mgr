@@ -68,24 +68,63 @@ NameCheap's manual (Linux and router) setup uses the FastVPN
 .I network
 username and password shown in the FastVPN account panel, not the
 namecheap.com account login.
+.PP
+Config
+.IR NAME 's
+login is the netrc entry for machine
+.BI vpn- NAME\fR,
+in the format ftp, curl and git read from
+.IR ~/.netrc :
+.PP
+.RS
+.nf
+machine vpn-london login USERNAME password PASSWORD
+.fi
+.RE
+.PP
+It is looked up in
+.I /etc/net-mgr/secrets/netrc
+(root's, mode 0600) and then in
+.I ~/.netrc
+(under
+.BR sudo ,
+also in the calling user's
+.IR ~/.netrc ).
+A
+.B default
+entry is never used. A value with blanks, quotes or a leading
+.B #
+is written in double quotes.
+.PP
 .B setup
-asks for them on the terminal the first time, or reads them from
+asks for the login on the terminal when there is none yet, or reads it from
 .B \-\-password\-file
-(two lines: username, then password).
-They are stored once per provider in
-.I /etc/net-mgr/secrets/vpn-namecheap
-(mode 0600) and reused by every NameCheap config.
-A config made with
-.B \-\-ovpn
-gets its own
-.IR /etc/net-mgr/secrets/vpn- NAME .
-Rerun
+(two lines, username then password, or a netrc file with a
+.BI "machine vpn-" NAME
+entry), and writes it to
+.IR /etc/net-mgr/secrets/netrc .
+It never writes
+.IR ~/.netrc .
+A new login given to one NameCheap config also goes to the provider's other
+configs that had the same login before (or none); one with a login of its own
+keeps it. A new config takes the login its provider's other configs share,
+when they all have the same one. A config that changes provider (or switches
+to or from
+.BR \-\-ovpn )
+does not keep its old login.
+.B start
+reads the login every time, so editing an entry takes effect at the next
+.B start
+without rerunning
+.BR setup .
+.PP
+Configs set up before netrc kept one two-line file per provider,
+.IR /etc/net-mgr/secrets/vpn-namecheap .
+It is still read, after both netrc files. The next
 .B setup
-for any one of the configs with
-.B \-\-user
-(or
-.BR \-\-password\-file )
-to change them; every config of that provider then uses the new ones.
+of any of its configs moves it into
+.I /etc/net-mgr/secrets/netrc
+and deletes it.
 .SH BACKENDS
 .TP
 .B nm
@@ -93,7 +132,9 @@ A NetworkManager VPN profile called
 .BI net-vpn- NAME\fR,
 imported from the .ovpn, with the CA moved to
 .IR /etc/net-mgr/vpn/ NAME .ca.pem
-and the credentials saved in the profile.
+and a copy of the login saved in the profile (refreshed by
+.B start
+when the netrc entry changes).
 DNS pushed by the server is applied by NetworkManager, with
 .B ipv4.dns-priority=-50
 so it takes precedence over the LAN's resolvers.
@@ -156,7 +197,12 @@ Set the username and prompt for the password.
 .TP
 .BI \-\-password\-file " FILE"
 Read the username and password from
-.IR FILE .
+.IR FILE :
+two lines, or netrc form, of which only the
+.BI "machine vpn-" NAME
+entry is used: another machine's login, or a
+.B default
+entry, is never sent to the VPN server.
 With
 .BR \-\-user ,
 .I FILE
@@ -213,8 +259,11 @@ then waits up to 60 s for the tunnel and prints the interface traffic now
 leaves by and the public IPv4 address, which it asks ipinfo.io for (skip that
 with
 .BR \-\-no\-ip ).
-On an authentication failure it says that NameCheap wants the network
-credentials.
+Without a login it stops before touching anything, and says which entry to
+add. When the server refuses the login, it says so first, naming the user and
+the file it came from, then that NameCheap wants the network credentials;
+NetworkManager's own message for this case, "No valid secrets", follows
+among the details.
 .TP
 .BR stop " [" \fINAME\fR "]"
 Turn VPN mode off and remove the routes that
@@ -227,7 +276,8 @@ it stops whichever config is up.
 Show the configs, which one is up, the interface traffic leaves by, the
 ranges kept off the tunnel, and the public IPv4 address (skip that with
 .BR \-\-no\-ip ).
-Does not need root.
+Does not need root; as root it also shows each config's login (the username
+and where it comes from, never the password).
 .TP
 .B list
 Show only the configs.
@@ -239,9 +289,12 @@ List NameCheap locations, all of them or those matching
 .BR \-\-location ).
 .TP
 .BI remove " NAME"
-Stop the config if it is up, then delete its profile or unit config and its
-files. The provider's credentials are deleted along with the last config
-that uses them.
+Stop the config if it is up, then delete its profile or unit config, its
+files, and its entry in
+.I /etc/net-mgr/secrets/netrc
+(not in
+.IR ~/.netrc ).
+An old per-provider credentials file goes with the last config using it.
 .SH CAVEATS
 A full-tunnel VPN sends the replies to inbound connections from outside the
 LAN (port forwards, ssh from another site) through the tunnel, so those
@@ -268,11 +321,28 @@ Config metadata: provider, location, protocol, backend and options.
 .IR /etc/net-mgr/vpn/ NAME .ca.pem
 Provider CA (nm backend).
 .TP
+.I /etc/net-mgr/secrets/netrc
+Logins, netrc format, one
+.BI "machine vpn-" NAME
+entry per config; mode 0600.
+.TP
+.I ~/.netrc
+Fallback logins, same format; read only.
+.TP
 .IR /etc/net-mgr/secrets/vpn- PROVIDER
-Credentials: username and password, one per line, mode 0600.
+Old per-provider login (two lines), read last until
+.B setup
+moves it into netrc.
 .TP
 .IR /etc/openvpn/client/net-vpn- NAME .conf
 Generated OpenVPN config (openvpn backend).
+.TP
+.IR /run/net-vpn/ NAME .auth
+The login as openvpn reads it (two lines, mode 0600), written by
+.B start
+and removed by
+.B stop
+(openvpn backend).
 .TP
 .IR /run/net-vpn/ NAME .routes
 Routes that

@@ -62,7 +62,8 @@ Usage:
       --tcp                      OpenVPN over TCP 443-style (default UDP)
       --ovpn FILE                use this .ovpn instead of a NameCheap location
       --user USER, -u USER       VPN username (prompts for the password)
-      --password-file FILE       two lines: username, password
+      --password-file FILE       two lines (username, password), or a netrc
+                                 file with a 'machine vpn-NAME' entry
       --backend nm|openvpn       default: nm when NetworkManager is running
       --block-ipv6               make global IPv6 unreachable in VPN mode
       --direct CIDR              keep CIDR on the normal uplink (repeatable)
@@ -77,8 +78,10 @@ Usage:
 
 NameCheap credentials are the FastVPN *network* username and password from the
 FastVPN account panel (needed for manual/router/Linux setups) — not your
-namecheap.com login. They are stored once per provider in
-/etc/net-mgr/secrets/vpn-namecheap and reused by every NameCheap config.
+namecheap.com login. Config NAME's login is the netrc entry
+  machine vpn-NAME login USER password PASS
+in /etc/net-mgr/secrets/netrc, else in ~/.netrc. setup writes the first; a
+new login given to one NameCheap config goes to the others that shared it.
 
 setup, start, stop and remove need root.
 EOT
@@ -257,12 +260,120 @@ sub nm_delete_profile {
         for grep { $_->{name} eq $id } nm_connections();
 }
 
-# The other NM configs that use secret SECRET: they hold their own copy of
-# the credentials, so new ones given to config NAME must be copied to them.
-sub nm_sharing {
+# ---------------------------------------------------------------- credentials
+#
+# Config NAME's login is the netrc entry `machine vpn-NAME`: in
+# /etc/net-mgr/secrets/netrc, else ~/.netrc (NetMgr::Secret::netrc_lookup).
+# Configs made before netrc kept one two-line file per provider
+# (/etc/net-mgr/secrets/vpn-namecheap); it is read last, until setup moves it
+# into netrc. An NM profile holds a copy of the login, refreshed at start; an
+# openvpn unit reads a two-line file written at start under $RUN.
+
+sub creds_machine { "vpn-$_[0]" }
+
+sub legacy_secret_path {
+    my ($m) = @_;
+    return length($m->{secret} // '') ? NetMgr::Secret::dir() . "/$m->{secret}" : undef;
+}
+
+# (user, pass, where) for config M — where names the file and entry — or ().
+sub creds_for {
+    my ($m) = @_;
+    my $machine = creds_machine($m->{name});
+    if (my $e = NetMgr::Secret::netrc_lookup($machine)) {
+        return ($e->{login}, $e->{password}, "$e->{file}, machine $machine")
+            if length($e->{login} // '') && length($e->{password} // '');
+        print STDERR "net-vpn: $e->{file}: machine $machine has no login and password\n";
+        return ();
+    }
+    my $lp = legacy_secret_path($m);
+    if (defined $lp && -e $lp) {
+        my ($t) = NetMgr::Secret::get($m->{secret});
+        my ($u, $p) = NetMgr::Vpn::parse_auth($t // '');
+        return ($u, $p, $lp) if defined $u;
+    }
+    return ();
+}
+
+sub runtime_auth_path { "$RUN/$_[0].auth" }
+
+# Other configs of the same provider (same secret) — they shared one login
+# before netrc and are kept in step when it changes.
+sub sharing {
     my ($name, $secret) = @_;
-    return grep { $_->{name} ne $name && ($_->{secret} // '') eq $secret
-                  && ($_->{backend} // '') eq 'nm' } all_configs();
+    return grep { $_->{name} ne $name && ($_->{secret} // '') eq $secret } all_configs();
+}
+
+# Of those, the ones whose login is USER/PASS (the old login of config NAME)
+# or who have none: they follow when NAME's login changes. One with a login
+# of its own keeps it.
+sub shares_login {
+    my ($name, $secret, $user, $pass) = @_;
+    return grep {
+        my ($u, $p) = creds_for($_);
+        !defined $u || (defined $user && $u eq $user && $p eq $pass)
+    } sharing($name, $secret);
+}
+
+# Make config M's backend use USER/PASS: the NM profile's copy when it
+# differs, or the two-line file the openvpn unit reads (pointing an older
+# config's unit at it). Returns undef, or why not.
+sub apply_creds {
+    my ($m, $user, $pass) = @_;
+    if (($m->{backend} // '') eq 'nm') {
+        my $id = NetMgr::Vpn::nm_id($m->{name});
+        my ($c) = grep { $_->{name} eq $id } nm_connections();
+        return "no NetworkManager profile $id (rerun setup)" unless $c && $c->{file};
+        my $kf = slurp($c->{file}) // return "read $c->{file}: $!";
+        return undef if (NetMgr::Vpn::keyfile_get($kf, 'vpn', 'username') // '') eq $user
+                     && (NetMgr::Vpn::keyfile_get($kf, 'vpn-secrets', 'password') // '') eq $pass;
+        return nm_set_creds($m->{name}, $user, $pass);
+    }
+    make_path($RUN, { mode => 0755 });
+    my $auth = runtime_auth_path($m->{name});
+    spew($auth, "$user\n$pass\n", 0600);
+    my $conf = "$OVPN_CLIENT_DIR/net-vpn-$m->{name}.conf";
+    my $c = slurp($conf);
+    if (defined $c && $c =~ /^auth-user-pass\s+(\S+)\s*$/m && $1 ne $auth) {
+        $c =~ s/^auth-user-pass\s+\S+\s*$/auth-user-pass $auth/m;
+        spew($conf, $c, 0600);
+    }
+    return undef;
+}
+
+# Configs that still read the old per-provider file SECRET get netrc entries
+# of their own with its login, and the file goes. Says what it moved. With
+# dry => 1 it only says what it would do; skip and done name configs a dry
+# run has already accounted for (they get a new login, or are the one being
+# set up).
+sub migrate_legacy {
+    my ($secret, %o) = @_;
+    my $lp = NetMgr::Secret::dir() . "/$secret";
+    return unless -e $lp;
+    my ($t) = NetMgr::Secret::get($secret);
+    my ($u, $p) = NetMgr::Vpn::parse_auth($t // '');
+    return unless defined $u;
+    my $np = NetMgr::Secret::netrc_path();
+    my @moved;
+    for my $c (grep { ($_->{secret} // '') eq $secret } all_configs()) {
+        my (undef, undef, $from) = creds_for($c);
+        next if defined $from && $from ne $lp;
+        next if $o{dry} && ($o{skip}{ $c->{name} } || $o{done}{ $c->{name} });
+        if ($o{dry}) {
+            print "# login also -> $np, machine ", creds_machine($c->{name}), " (from $lp)\n";
+        } else {
+            my $err = NetMgr::Secret::netrc_store(creds_machine($c->{name}), $u, $p);
+            die_msg($err) if $err;
+        }
+        push @moved, $c->{name};
+    }
+    if ($o{dry}) {
+        print "# $lp -> deleted\n";
+        return;
+    }
+    unlink $lp;
+    print @moved ? "net-vpn: moved the login of " . join(', ', @moved) . " from $lp to $np\n"
+                 : "net-vpn: removed $lp (every config has its own login now)\n";
 }
 
 # Write the credentials into config NAME's NM keyfile, saved by the system
@@ -570,25 +681,55 @@ sub cmd_setup {
         $m{direct} = $old->{direct};
     }
 
-    # Credentials: from --password-file, asked for, or the ones already stored.
-    my $secret_path = NetMgr::Secret::dir() . "/$m{secret}";
+    # Credentials: from --password-file, asked for, or the ones already stored
+    # (netrc, ~/.netrc, or the old per-provider file).
+    my $machine = creds_machine($name);
+    my ($cur_user, $cur_pass, $cur_from) = creds_for(\%m);
+    # A config moved to another provider (or to or from --ovpn) does not keep
+    # its login: that belongs to the other server.
+    my $moved = $old && ($old->{secret} // '') ne $m{secret};
+    ($cur_user, $cur_pass, $cur_from) = () if $moved;
+    # A new config of a provider takes the login its other configs share, as
+    # when one file held it for them all.
+    my $sibling;
+    if (!defined $cur_user && $m{provider} ne 'custom') {
+        my (%seen, @l);
+        for my $c (sharing($name, $m{secret})) {
+            my ($u, $p) = creds_for($c);
+            push @l, [ $u, $p, $c->{name} ] if defined $u && !$seen{"$u\0$p"}++;
+        }
+        if (@l == 1) {
+            ($cur_user, $cur_pass, $cur_from) = ($l[0][0], $l[0][1], "the login of $l[0][2]");
+            $sibling = 1;
+        }
+    }
     my ($user, $pass, $new_creds);
     if (defined $o{'password-file'}) {
         $new_creds = 1;
         my $t = slurp($o{'password-file'}) // die_msg("read $o{'password-file'}: $!");
-        ($user, $pass) = NetMgr::Vpn::parse_auth($t);
-        if (!defined $user && defined $o{user}) {           # a file with only the password
-            ($pass = $t) =~ s/\s+\z//;
-            $user = $o{user};
+        if ($t =~ /^\s*(?:machine|default)\s/m) {
+            # Only this config's entry: another machine's login (a ~/.netrc
+            # holds many) must never be sent to the VPN server.
+            my $ents = NetMgr::Secret::netrc_parse($t);
+            my ($e) = grep { ($_->{machine} // '') eq $machine } @$ents;
+            die_msg("$o{'password-file'}: no 'machine $machine' entry (it has: "
+                  . join(', ', map { $_->{machine} // 'default' } @$ents) . ")") unless $e;
+            ($user, $pass) = ($o{user} // $e->{login}, $e->{password});
+        } else {
+            ($user, $pass) = NetMgr::Vpn::parse_auth($t);
+            if (!defined $user && defined $o{user}) {           # a file with only the password
+                ($pass = $t) =~ s/\s+\z//;
+                $user = $o{user};
+            }
+            $user = $o{user} if defined $o{user};
         }
-        die_msg("$o{'password-file'}: want two lines, username then password")
-            unless defined $user && defined $pass && length $pass;
-        $user = $o{user} if defined $o{user};
-    } elsif (defined $o{user} || !-e $secret_path) {
+        die_msg("$o{'password-file'}: want two lines (username, password) or a netrc entry")
+            unless length($user // '') && length($pass // '');
+    } elsif (defined $o{user} || !defined $cur_user) {
         if ($dry) {
             print "# would ask for the VPN username and password\n";
         } else {
-            print "VPN credentials for $m{secret}"
+            print "VPN login for $name (netrc machine $machine)"
                 . ($m{provider} eq 'namecheap'
                    ? " — the FastVPN *network* username/password from the FastVPN panel,"
                      . " not your namecheap.com login" : '') . "\n";
@@ -597,13 +738,10 @@ sub cmd_setup {
             die_msg("username and password are both needed") unless length $user && length $pass;
             $new_creds = 1;
         }
-    } elsif (!$dry) {
-        my ($t, $err) = NetMgr::Secret::get($m{secret});
-        die_msg($err) if $err;
-        ($user, $pass) = NetMgr::Vpn::parse_auth($t);
-        die_msg("$secret_path is not 'username<newline>password' — rerun with --user")
-            unless defined $user;
+    } else {
+        ($user, $pass) = ($cur_user, $cur_pass);
     }
+    my $would_new = $new_creds || defined $o{user} || !defined $cur_user;
 
     my $ca_path = "$ETC/$name.ca.pem";
     my $conf_path = "$OVPN_CLIENT_DIR/net-vpn-$name.conf";
@@ -621,9 +759,21 @@ sub cmd_setup {
     if ($dry) {
         print "# config $name: $label, backend $backend\n";
         print "# metadata -> ", meta_path($name), "\n", NetMgr::Vpn::format_meta(\%m);
-        print "# credentials -> $secret_path", (-e $secret_path && !defined $user ? " (kept)" : ''), "\n";
-        print "# credentials also -> NetworkManager profile ", NetMgr::Vpn::nm_id($_->{name}), "\n"
-            for ($new_creds || defined $o{user} || !-e $secret_path) ? nm_sharing($name, $m{secret}) : ();
+        my $legacy = legacy_secret_path(\%m);
+        my $moving = !$would_new && !$sibling && defined $legacy && ($cur_from // '') eq $legacy;
+        print "# login -> ", ($would_new ? NetMgr::Secret::netrc_path() . ", machine $machine"
+                            : $sibling ? NetMgr::Secret::netrc_path() . ", machine $machine ($cur_from)"
+                            : $moving  ? NetMgr::Secret::netrc_path() . ", machine $machine (moved from $legacy)"
+                            : "kept: $cur_from"), "\n";
+        print "# (its old login is not kept: the config changes provider)\n" if $moved;
+        my @also = $would_new ? shares_login($name, $m{secret}, $cur_user, $cur_pass) : ();
+        print "# login also -> ", NetMgr::Secret::netrc_path(), ", machine ",
+              creds_machine($_->{name}),
+              (($_->{backend} // '') eq 'nm' ? " and NM profile " . NetMgr::Vpn::nm_id($_->{name}) : ''),
+              "\n" for @also;
+        migrate_legacy($m{secret}, dry => 1, skip => { map { $_->{name} => 1 } @also },
+                       done => { $name => 1 })
+            if length($m{secret} // '');
         if ($backend eq 'nm') {
             my ($t, $pem) = NetMgr::Vpn::split_ca($ovpn, $ca_path);
             print "# CA -> $ca_path\n" if defined $pem;
@@ -634,7 +784,7 @@ sub cmd_setup {
                 . " would keep using the current resolver"), "\n";
             print "# -> $conf_path (", NetMgr::Vpn::unit_of($name), ")\n",
                   NetMgr::Vpn::render_openvpn($ovpn, name => $name, source => $label,
-                      auth_file => $secret_path, dns => $dns, dns_hook => $dns_hook);
+                      auth_file => runtime_auth_path($name), dns => $dns, dns_hook => $dns_hook);
         }
         return 0;
     }
@@ -646,8 +796,8 @@ sub cmd_setup {
     }
 
     make_path($ETC, { mode => 0755 });
-    make_path(NetMgr::Secret::dir(), { mode => 0700 });
-    spew($secret_path, "$user\n$pass\n", 0600) if defined $user;
+    # Who shared the old login has to be worked out before it changes.
+    my @share = $new_creds ? shares_login($name, $m{secret}, $cur_user, $cur_pass) : ();
 
     if ($backend eq 'nm') {
         unlink $conf_path;                         # in case it was an openvpn config before
@@ -677,22 +827,28 @@ sub cmd_setup {
         unlink $ca_path;
         make_path($OVPN_CLIENT_DIR, { mode => 0755 });
         spew($conf_path, NetMgr::Vpn::render_openvpn($ovpn, name => $name, source => $label,
-            auth_file => $secret_path, dns => $dns, dns_hook => $dns_hook), 0600);
+            auth_file => runtime_auth_path($name), dns => $dns, dns_hook => $dns_hook), 0600);
         print "net-vpn: no openvpn DNS hook here — in VPN mode lookups still go to the"
             . " current resolver.\n  Install openvpn-systemd-resolved (systemd-resolved hosts)"
             . " or resolvconf, then rerun setup.\n" unless $dns;
     }
     spew(meta_path($name), NetMgr::Vpn::format_meta(\%m), 0644);
 
-    # The credentials are shared by every config of the provider, but each NM
-    # profile holds its own copy (openvpn configs read the secret file).
-    if ($new_creds) {
-        for my $other (nm_sharing($name, $m{secret})) {
-            my $err = nm_set_creds($other->{name}, $user, $pass);
-            print $err ? "net-vpn: $other->{name} keeps its old credentials: $err\n"
-                       : "net-vpn: new credentials saved in $other->{name} too\n";
-        }
+    # The login is written only now that the backend is set up: a setup that
+    # died above leaves netrc as it was, so a rerun still sees who shared it.
+    if ($new_creds || $sibling) {
+        my $err = NetMgr::Secret::netrc_store($machine, $user, $pass);
+        die_msg($err) if $err;
     }
+    # A new login goes to the provider's other configs that shared the old one
+    # (each has its own netrc entry, and an NM profile its own copy).
+    for my $other (@share) {
+        my $err = NetMgr::Secret::netrc_store(creds_machine($other->{name}), $user, $pass);
+        $err //= nm_set_creds($other->{name}, $user, $pass) if ($other->{backend} // '') eq 'nm';
+        print $err ? "net-vpn: $other->{name} keeps its old login: $err\n"
+                   : "net-vpn: the new login is $other->{name}'s too\n";
+    }
+    migrate_legacy($m{secret}) if length($m{secret} // '');
 
     my $n = () = all_configs();
     print "net-vpn: config '$name' ready — $label, backend $backend\n"
@@ -706,6 +862,7 @@ sub stop_one {
     my ($m) = @_;
     my ($out, $rc) = backend_down($m);
     unpin_routes($m->{name});
+    unlink runtime_auth_path($m->{name});
     return ($rc == 0, $out);
 }
 
@@ -715,14 +872,24 @@ sub cmd_start {
     GetOptionsFromArray(\@args, \%o, 'no-ip') or exit 2;
     need_root('start');
     my $m = pick_config(shift @args);
+    if (is_active($m)) {
+        print "net-vpn: $m->{name} is already up — traffic leaves via ", egress(), "\n";
+        return 0;
+    }
+
+    # The login first, so a missing one never takes down a VPN that is up.
+    my $machine = creds_machine($m->{name});
+    my ($user, $pass, $from) = creds_for($m);
+    die_msg("no login for $m->{name}: add the line\n"
+          . "  machine $machine login USERNAME password PASSWORD\n"
+          . "to " . NetMgr::Secret::netrc_path() . " (or ~/.netrc), or run\n"
+          . "  sudo net-vpn setup $m->{name} --user USERNAME") unless defined $user;
+    # The netrc entry may have changed since setup copied it.
+    if (my $err = apply_creds($m, $user, $pass)) { die_msg("$m->{name}: $err") }
 
     for my $other (grep { $_->{name} ne $m->{name} && is_active($_) } all_configs()) {
         print "net-vpn: stopping $other->{name} first\n";
         stop_one($other);
-    }
-    if (is_active($m)) {
-        print "net-vpn: $m->{name} is already up — traffic leaves via ", egress(), "\n";
-        return 0;
     }
 
     print "net-vpn: VPN mode on — $m->{name}: ", label_of($m), "\n";
@@ -730,13 +897,23 @@ sub cmd_start {
     my ($ok, $out) = backend_up($m);
     unless ($ok) {
         unpin_routes($m->{name});
-        print STDERR "net-vpn: $m->{name} did not come up:\n$out";
-        print STDERR "net-vpn: the server refused the credentials."
-            . (($m->{provider} // '') eq 'namecheap'
-               ? " NameCheap wants the FastVPN *network* username/password (FastVPN panel),"
-                 . " not the namecheap.com login" : '')
-            . ":\n  sudo net-vpn setup $m->{name} --user USERNAME\n"
-            if grep { NetMgr::Vpn::auth_refused($_) } split /\n/, $out;
+        unlink runtime_auth_path($m->{name});
+        if (grep { NetMgr::Vpn::auth_refused($_) } split /\n/, $out) {
+            # Said first: NM's own line, "No valid secrets", reads as if
+            # nothing had been sent.
+            my ($file) = $from =~ /\A(.*), machine /;
+            print STDERR "net-vpn: $m->{name}: the VPN server refused the login '$user'"
+                . " (from $from).\n"
+                . (($m->{provider} // '') eq 'namecheap'
+                   ? "  NameCheap wants the FastVPN *network* username/password from the"
+                     . " FastVPN panel, not the namecheap.com login.\n" : '')
+                . "  Fix it with: sudo net-vpn setup $m->{name} --user USERNAME\n"
+                . (defined $file ? "  (or edit machine $machine in $file)\n" : '');
+            $out =~ s/^/  /mg;
+            print STDERR "details:\n$out";
+        } else {
+            print STDERR "net-vpn: $m->{name} did not come up:\n$out";
+        }
         return 1;
     }
     print "net-vpn: up — traffic leaves via ", egress(), "\n";
@@ -801,6 +978,17 @@ sub cmd_status {
     $_->{_up} = is_active($_) for @all;
     if (@all) { print_table(@all); print "\n" }
     else      { print "net-vpn: no configs (net-vpn setup NAME --location LOC)\n" }
+    if (@all && $> == 0) {
+        # Which login each config would use, and from where; never the password.
+        for my $m (@all) {
+            my ($u, undef, $from) = creds_for($m);
+            printf "login for %s: %s\n", $m->{name},
+                defined $u ? "$u ($from)"
+                           : "none — add machine " . creds_machine($m->{name})
+                             . " to " . NetMgr::Secret::netrc_path() . " or ~/.netrc";
+        }
+        print "\n";
+    }
     my @up = grep { $_->{_up} } @all;
     print "VPN mode: ", (@up ? "ON (" . join(', ', map { $_->{name} } @up) . ")" : 'off'), "\n";
     print "traffic leaves via: ", egress(), "\n";
@@ -836,9 +1024,15 @@ sub cmd_remove {
     nm_delete_profile($m->{name});
     unlink "$OVPN_CLIENT_DIR/net-vpn-$m->{name}.conf", "$ETC/$m->{name}.ca.pem",
            meta_path($m->{name}), route_state($m->{name});
-    # Credentials are per provider; drop them with the last config using them.
-    my $sp = NetMgr::Secret::dir() . "/$m->{secret}";
-    if ($m->{secret} && -e $sp && !grep { ($_->{secret} // '') eq $m->{secret} } all_configs()) {
+    # Its netrc entry goes with it (never ~/.netrc, which is the user's); the
+    # old per-provider file with the last config still using it.
+    my $machine = creds_machine($m->{name});
+    my $np = NetMgr::Secret::netrc_path();
+    my $had = -e $np && NetMgr::Secret::netrc_find(slurp($np) // '', $machine);
+    if (my $err = NetMgr::Secret::netrc_delete($machine)) { print STDERR "net-vpn: $err\n" }
+    elsif ($had) { print "net-vpn: removed machine $machine from $np\n" }
+    my $sp = legacy_secret_path($m);
+    if (defined $sp && -e $sp && !grep { ($_->{secret} // '') eq $m->{secret} } all_configs()) {
         unlink $sp;
         print "net-vpn: removed $sp (no other config uses it)\n";
     }

@@ -172,6 +172,20 @@ sub keyfile_set {
     return join("\n", @out) . "\n";
 }
 
+# KEY's value in [SECTION] of an NM keyfile, unescaped, or undef.
+sub keyfile_get {
+    my ($text, $section, $key) = @_;
+    my $in;
+    for my $l (split /\n/, $text // '') {
+        if ($l =~ /\A\[(.+)\]\s*\z/) { $in = ($1 eq $section); next }
+        next unless $in && $l =~ /\A\Q$key\E\s*=[ \t]*(.*)\z/;
+        (my $v = $1) =~ s/\\(.)/$1 eq 'n' ? "\n" : $1 eq 't' ? "\t" : $1 eq 'r' ? "\r"
+                                : $1 eq 's' ? ' ' : $1/ge;
+        return $v;
+    }
+    return undef;
+}
+
 # Per-config metadata, /etc/net-mgr/vpn/NAME.conf: flat key=value.
 our @META_KEYS = qw(provider location proto source backend secret block_ipv6 direct);
 
