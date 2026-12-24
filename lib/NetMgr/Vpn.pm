@@ -354,19 +354,26 @@ sub render_killswitch {
 # ---- watchdog
 #
 # What `net-vpn watch` does next for the config VPN mode is on for, from what
-# it sees now (ACTIVE: NM or systemd has the connection up or coming up;
-# HEALTHY: it is active, the default route goes through a tun device, and the
-# tunnel passes packets) and
-# its state from earlier runs (down_since, next_try, gave_up):
+# it sees now and its state from earlier runs (down_since, next_try, gave_up):
+#   ACTIVE   NM or systemd has the connection up or coming up
+#   SETTLED  ...and says it is fully up (NM 'activated', the unit 'active'),
+#            not still connecting
+#   ROUTED   ...and the default route goes through a tun device
+#   HEALTHY  ...and the tunnel passes packets
+#   RESUMED  the machine woke from sleep in the last couple of minutes
+# The next step is one of:
 #   ok      the tunnel carries the traffic
 #   none    it gave up (the server refused the login); only start or stop end that
 #   wait    backing off after a failed try, or still within the grace: NM
-#           reconnecting by itself gets $WATCH_GRACE seconds; a tunnel that
-#           holds the route (ROUTED) but passes nothing gets $WATCH_STALL_GRACE,
-#           since openvpn's own reconnect cannot look up its servers while the
-#           host's DNS is behind that tunnel
+#           still connecting gets $WATCH_GRACE seconds; a connection that is
+#           up by its own account (SETTLED, or ROUTED) but passes nothing gets
+#           $WATCH_STALL_GRACE, since openvpn's own reconnect cannot look up its
+#           servers while the host's DNS is behind that tunnel, and NM does
+#           not always route a tunnel that openvpn reopened by itself
 #   up      nothing is active: bring the config up
-#   bounce  active but without a working tunnel past the grace: down, then up
+#   bounce  active but without a working tunnel past the grace, or at once
+#           after a wake from sleep (neither NM nor openvpn reliably recover
+#           a tunnel that slept): down, then up
 our $WATCH_GRACE       = 90;
 our $WATCH_STALL_GRACE = 40;
 
@@ -377,8 +384,10 @@ sub watch_decide {
     return 'none' if $s->{gave_up};
     return 'wait' if ($s->{next_try} // 0) > $a{now};
     return 'up' unless $a{active};
+    return 'bounce' if $a{resumed};
     my $since = $s->{down_since} // $a{now};
-    return $a{now} - $since >= ($a{routed} ? $WATCH_STALL_GRACE : $WATCH_GRACE) ? 'bounce' : 'wait';
+    my $grace = $a{routed} || $a{settled} ? $WATCH_STALL_GRACE : $WATCH_GRACE;
+    return $a{now} - $since >= $grace ? 'bounce' : 'wait';
 }
 
 # Seconds to wait after the Nth failed try in a row: 20, 40, 80, 160, then 300.

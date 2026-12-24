@@ -227,6 +227,15 @@ is(NetMgr::Vpn::watch_decide(%h, active => 1, routed => 1, healthy => 0, state =
    'routed but passing nothing: 39 s in, waiting');
 is(NetMgr::Vpn::watch_decide(%h, active => 1, routed => 1, healthy => 0, state => { down_since => 960 }), 'bounce',
    '...40 s: bounce (openvpn cannot reconnect by itself with DNS behind the dead tunnel)');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, settled => 1, healthy => 0, state => { down_since => 960 }), 'bounce',
+   'connected by its own account but unrouted: 40 s, like a stall');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, settled => 0, healthy => 0, state => { down_since => 960 }), 'wait',
+   '...still connecting: 90 s');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, resumed => 1, healthy => 0, state => {}), 'bounce',
+   'just after a wake: restart at once');
+is(NetMgr::Vpn::watch_decide(%h, active => 0, resumed => 1, healthy => 0, state => {}), 'up', '...or bring it up');
+is(NetMgr::Vpn::watch_decide(%h, active => 1, resumed => 1, healthy => 0, state => { next_try => 1100 }), 'wait',
+   '...but not inside a backoff');
 is_deeply([ map { NetMgr::Vpn::watch_backoff($_) } 0 .. 7 ], [ 20, 20, 40, 80, 160, 300, 300, 300 ], 'backoff 20 s doubling to 300 s');
 my $st = NetMgr::Vpn::format_state({ name => 'london', last_error => "a\nb", tries => 2, 'Bad-Key' => 1, empty => '' });
 is($st, "# net-vpn: VPN mode state (net-vpn start / stop / watch)\nlast_error=a b\nname=london\ntries=2\n",

@@ -617,6 +617,29 @@ sub tunnel_up {
     return defined $dev && -e "/sys/class/net/$dev/tun_flags";
 }
 
+# Whether the backend says config M is fully up, not still connecting: NM's
+# 'activated' (not 'activating'), the unit's 'active'.
+sub backend_settled {
+    my ($m) = @_;
+    if (($m->{backend} // '') eq 'nm') {
+        my ($out) = capture('nmcli', '-t', '-f', 'NAME,STATE', 'connection', 'show', '--active');
+        my $id = NetMgr::Vpn::nm_id($m->{name});
+        return scalar grep { my @f = nm_split($_); $f[0] eq $id && ($f[1] // '') eq 'activated' }
+                      split /\n/, $out;
+    }
+    my ($st) = capture('systemctl', 'is-active', NetMgr::Vpn::unit_of($m->{name}));
+    return $st =~ /\Aactive\b/ ? 1 : 0;
+}
+
+# Seconds this machine has spent asleep since boot (CLOCK_BOOTTIME counts a
+# suspend, CLOCK_MONOTONIC does not): it grows across each suspend, so the
+# watchdog can tell that a round is the first after a wake.
+sub slept_total {
+    my $d = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_BOOTTIME())
+                 - Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
+    return defined $d ? int($d) : 0;
+}
+
 # Whether the tunnel passes packets: its gateway answers a ping, or (for one
 # that ignores pings) a TCP connect through it to NET_VPN_PROBE (1.1.1.1:443)
 # works. A dead server leaves the tunnel's route in place while openvpn
@@ -1294,10 +1317,20 @@ sub cmd_watch {
         return 0;
     }
     my $now = time;
+    # A wake since the last round: the next 2 minutes count as just after one.
+    my $slept = slept_total();
+    if (defined $s->{slept} && $slept > $s->{slept} + 2) {
+        $s->{woke} = $now;
+        print "net-vpn watch: $m->{name}: woke from sleep\n";
+    }
+    if (($s->{slept} // -1) != $slept) { $s->{slept} = $slept; write_mode($s) }
+    my $resumed = defined $s->{woke} && $now - $s->{woke} < 120;
     my $active = is_active($m);
+    my $settled = $active && backend_settled($m);
     my $routed = $active && tunnel_up();
     my $healthy = $routed && tunnel_passes();
-    my $act = NetMgr::Vpn::watch_decide(now => $now, active => $active, routed => $routed,
+    my $act = NetMgr::Vpn::watch_decide(now => $now, active => $active, settled => $settled,
+                                        routed => $routed, resumed => $resumed,
                                         healthy => $healthy, state => $s);
     if ($act eq 'ok') {
         if (defined $s->{down_since}) {
@@ -1315,13 +1348,15 @@ sub cmd_watch {
     unless (defined $s->{down_since}) {
         $s->{down_since} = $now;
         print "net-vpn watch: $m->{name}: ",
-              ($routed ? 'the tunnel passes no traffic (its server stopped answering?)'
-             : $active ? 'the tunnel is down (NetworkManager is reconnecting)' : 'the tunnel is down'), "\n";
+              ($routed  ? 'the tunnel passes no traffic (its server stopped answering?)'
+             : $settled ? 'the tunnel is down (the connection says it is up, but nothing is routed through it)'
+             : $active  ? 'the tunnel is down (NetworkManager is reconnecting)' : 'the tunnel is down'), "\n";
         write_mode($s);
     }
     return 0 if $act eq 'none' || $act eq 'wait';
 
-    print "net-vpn watch: $m->{name}: down for ", $now - $s->{down_since}, " s; ",
+    print "net-vpn watch: $m->{name}: down for ", $now - $s->{down_since}, " s",
+          ($resumed ? ', after a wake from sleep' : ''), "; ",
           ($act eq 'bounce' ? 'restarting it' : 'bringing it back up'), "\n";
     # Down the way stop does it, waiting for the route to leave the tunnel, so
     # that the LAN's DNS is back before openvpn looks up the servers again.

@@ -194,11 +194,14 @@ menu. The tunnel counts as working when the default route goes through it
 and it passes packets: its gateway answers a ping, or (for a gateway that
 ignores pings) a TCP connection through it to 1.1.1.1:443 opens. A config
 that is up without a working tunnel is restarted after 90 s while
-NetworkManager is still reconnecting it (no route through the tunnel), and
-after 40 s when the tunnel holds the route but passes nothing. That second
-case is a server that stopped answering: openvpn reconnects by itself, but
-it cannot look up the servers' names while the host's DNS is the VPN's,
-behind the dead tunnel, and the restart gives the LAN's DNS back first. Each try that fails waits longer before
+NetworkManager is still connecting it, and after 40 s when it counts as
+connected but the tunnel has no route or passes nothing. That covers a server
+that stopped answering: openvpn reconnects by itself, but it cannot look up
+the servers' names while the host's DNS is the VPN's, behind the dead tunnel,
+and the restart gives the LAN's DNS back first. It also covers a tunnel that
+openvpn reopened by itself and NetworkManager did not route. In the first two
+minutes after a wake from sleep, a tunnel that is not working is restarted at
+once. Each try that fails waits longer before
 the next one (20 s, 40 s, 80 s, 160 s, then every 5 minutes). If the server
 refuses the login, the watchdog stops trying, since more tries would only count
 against the account, and

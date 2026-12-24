@@ -42,6 +42,8 @@ case "\$*" in
   "-t -f NAME,UUID,TYPE,FILENAME connection show --active")
      [ -e \$F/active ] && echo "net-vpn-london:uuid-1:vpn:$KF"; exit 0 ;;
   "-t -f NAME,UUID,TYPE,FILENAME connection show") echo "net-vpn-london:uuid-1:vpn:$KF"; exit 0 ;;
+  "-t -f NAME,STATE connection show --active")
+     [ -e \$F/active ] && { [ -e \$F/activating ] && echo "net-vpn-london:activating" || echo "net-vpn-london:activated"; }; exit 0 ;;
   "--wait 90 connection up id net-vpn-london")
      r=\$(cat \$F/up_result 2>/dev/null || echo ok)
      if [ "\$r" = ok ]; then touch \$F/active; echo $tundev > \$F/route; exit 0; fi
@@ -147,12 +149,27 @@ like($out, qr/the tunnel is down\n.*bringing it back up\n.*up again/s, 'watch: a
 is(mode()->{restarts}, 1, '...and counted');
 is(calls(qr/^nft -f/), 3, '...the kill switch redone before it (pins) and after it (servers)');
 
-put("$S/state/route", "enp0s3\n");                   # active, but no tunnel: NM reconnecting
+put("$S/state/route", "enp0s3\n"); put("$S/state/activating", '');   # active, no tunnel: NM reconnecting
 like(nv('watch'), qr/down \(NetworkManager is reconnecting\)/, 'watch: NM reconnecting is noticed');
 is(nv('watch'), '', '...and left alone within the grace');
 set_mode(down_since => time - 100);
 like(nv('watch'), qr/down for 1\d\d s; restarting it.*up again/s, '...bounced after 90 s');
 is(calls(qr/connection down id/), 1, '...with a down first');
+unlink "$S/state/activating";
+
+# NM says connected, but nothing is routed through the tunnel (openvpn
+# reopened it by itself after a wake, and NM did not route it): 40 s.
+put("$S/state/route", "enp0s3\n");
+like(nv('watch'), qr/says it is up, but nothing is routed/, 'watch: connected but unrouted is noticed');
+set_mode(down_since => time - 45);
+like(nv('watch'), qr/restarting it.*up again/s, '...restarted after 40 s');
+
+# The first round after a wake from sleep restarts a broken tunnel at once.
+set_mode(slept => -100);
+put("$S/state/route", "enp0s3\n");
+like(nv('watch'), qr/woke from sleep\n.*down for 0 s, after a wake from sleep; restarting it.*up again/s,
+     'watch: just after a wake, a broken tunnel is restarted at once');
+set_mode(woke => time - 1000);                       # long ago: the usual graces again
 
 # A server that stops answering: route still through the tunnel, no packets.
 put("$S/state/stall", '');
