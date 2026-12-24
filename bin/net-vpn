@@ -574,10 +574,15 @@ sub unpin_routes {
     unlink route_state($name);
 }
 
-sub egress {
+sub egress_route {
     my ($out, $rc) = capture('ip', '-4', 'route', 'get', '1.1.1.1');
-    return '(no IPv4 route)' if $rc;
-    my $r = NetMgr::Vpn::parse_route_get($out);
+    return $rc ? undef : NetMgr::Vpn::parse_route_get($out);
+}
+
+sub egress_dev { my $r = egress_route(); return $r && $r->{dev} }
+
+sub egress {
+    my $r = egress_route() // return '(no IPv4 route)';
     return ($r->{dev} // '?') . ($r->{via} ? " via $r->{via}" : '');
 }
 
@@ -860,9 +865,24 @@ sub cmd_setup {
 
 sub stop_one {
     my ($m) = @_;
+    # The tunnel's default route outlives backend_down: nmcli returns before NM
+    # has removed it (about a second on mediapc). Until it has gone, the next
+    # config's pin_routes would pin ssh peers and --direct ranges into the old
+    # tunnel, and stop would say traffic still leaves by it. So when traffic
+    # left by a tun device, wait (up to 5 s) for the route to move off it.
+    my $dev = egress_dev();
+    $dev = undef unless defined $dev && -e "/sys/class/net/$dev/tun_flags";
     my ($out, $rc) = backend_down($m);
     unpin_routes($m->{name});
     unlink runtime_auth_path($m->{name});
+    if (defined $dev && $rc == 0) {
+        my $t0 = Time::HiRes::time();
+        while (Time::HiRes::time() - $t0 < 5) {
+            my $now = egress_dev();
+            last unless defined $now && $now eq $dev;
+            select undef, undef, undef, 0.2;
+        }
+    }
     return ($rc == 0, $out);
 }
 

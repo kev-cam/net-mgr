@@ -271,6 +271,12 @@ Turn VPN mode off and remove the routes that
 added. With no
 .IR NAME ,
 it stops whichever config is up.
+It returns once the default route has left the tunnel (NetworkManager
+removes it a moment after the connection goes down), waiting up to 5 s,
+so the interface it then names is the one traffic really leaves by; a
+.B start
+that stops another config first waits the same way before keeping the ssh
+peers off the new tunnel.
 .TP
 .B status
 Show the configs, which one is up, the interface traffic leaves by, the
