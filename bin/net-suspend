@@ -354,6 +354,11 @@ sub mythtv {
     # Jobs, a shutdown lock, guide grabbing: what MythTV's own idle shutdown
     # asks before it powers down.
     if (have('mythshutdown')) {
+        # MythContext needs a HOME to look for config.xml in (it falls back to
+        # /etc/mythtv when that has none), and a system service has none: a
+        # timer, systemd-run, this script's own delayed --go. Without one
+        # mythshutdown exits 130, "Could not initialize MythContext".
+        local $ENV{HOME} = length($ENV{HOME} // '') ? $ENV{HOME} : ((getpwuid $<)[7] // '/');
         my ($out, $rc, $sig) = capture('mythshutdown', '--status', '1');
         my ($b, $n) = NetMgr::Wol::myth_status_reasons($rc, $sig, $out);
         push @{ $m{block} }, map { "MythTV: $_" } @$b;
