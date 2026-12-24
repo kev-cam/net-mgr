@@ -5977,9 +5977,10 @@ sub _merge_machines {
 sub _backfill_reservation_machines {
     my ($self) = @_;
     my $db = $self->{db} or return;
-    my $enabled = $self->{config}{manager}{backfill_reservation_machines};
-    $enabled = 1 unless defined $enabled;
-    return unless $enabled;
+    # Off with 0, off, no or false (any case); unset or anything else leaves
+    # it on. A plain truth test took the documented "=false" for true.
+    my $v = $self->{config}{manager}{backfill_reservation_machines};
+    return if defined $v && $v =~ /\A\s*(?:0|off|no|false)\s*\z/i;
     my $rows = eval {
         $db->dbh->selectall_arrayref(
             "SELECT ip, mac, name FROM dhcp_reservations
