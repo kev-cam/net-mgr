@@ -1,0 +1,729 @@
+#!/usr/bin/python3
+# net-mira — a Miracast receiver: makes this screen a target for Windows' Win+K.
+#
+# It speaks "Miracast over Infrastructure" ([MS-MICE]): the sender finds us by
+# WiFi Direct probe, but the session itself runs over the ordinary network, so
+# our own WiFi connection stays up. Plain WiFi Direct sessions are NOT supported.
+#
+#   net-mira              receiver; run as the desktop user. Listens on TCP 7250,
+#                         registers _display._tcp by mDNS, and feeds the picture
+#                         to a player's stdin as a plain MPEG transport stream:
+#                         --player mpv, vlc, mplayer or any command.
+#   net-mira advertise    run as root or in group netdev. Answers WiFi Direct probes through
+#                         wpa_supplicant while a receiver on this host is up, and
+#                         less often while something is showing: listening takes
+#                         the radio off its channel for a moment.
+#
+# The conversation, once a sender picks us:
+#   sender -> us :7250   SOURCE_READY, naming its RTSP port
+#   us -> sender :7236   RTSP (Wi-Fi Display M1..M7); each side sends requests
+#   sender -> us         RTP carrying MPEG-TS; payload goes to the player
+#
+# No stream encryption and no HDCP, so copy-protected video will not show, and
+# anyone on the same network can put a picture up while the receiver is open
+# (--allow narrows that).
+
+import argparse
+import asyncio
+import ipaddress
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+MICE_PORT = 7250
+RTSP_PORT = 7236
+SOURCE_READY, STOP_PROJECTION, SECURITY_HANDSHAKE, SESSION_REQUEST = 1, 2, 3, 4
+TLV_NAME, TLV_RTSP_PORT, TLV_SOURCE_ID = 0, 2, 3
+
+
+VERBOSE = False
+
+
+def trace(way, text):
+    if VERBOSE:
+        log(way, text.strip().replace('\r\n', ' | '))
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, file=sys.stderr, flush=True)
+
+
+# ---- [MS-MICE] messages --------------------------------------------------------
+
+class Bad(Exception):
+    pass
+
+
+def parse_mice(msg):
+    """One whole message -> (command, {tlv type: value})."""
+    if len(msg) < 4:
+        raise Bad('short message')
+    size, version, command = struct.unpack('>HBB', msg[:4])
+    if size != len(msg):
+        raise Bad('size field does not match')
+    if version != 1:
+        raise Bad('version %d' % version)
+    tlvs, p = {}, 4
+    while p < size:
+        if p + 3 > size:
+            raise Bad('truncated TLV')
+        t, n = struct.unpack('>BH', msg[p:p + 3])
+        if p + 3 + n > size:
+            raise Bad('TLV runs past the message')
+        tlvs[t] = msg[p + 3:p + 3 + n]
+        p += 3 + n
+    return command, tlvs
+
+
+def friendly_name(tlvs):
+    # The spec says UTF-16 and shows little-endian; GNOME adds a UTF-8 BOM.
+    raw = tlvs.get(TLV_NAME, b'')
+    if raw.startswith(b'\xef\xbb\xbf'):
+        text = raw[3:].decode('utf-8', 'replace')
+    else:
+        text = raw.decode('utf-16-le', 'replace')
+    return ''.join(c for c in text if c.isprintable())[:80] or 'unnamed sender'
+
+
+def rtsp_port(tlvs):
+    v = tlvs.get(TLV_RTSP_PORT)
+    if v is None:
+        return RTSP_PORT
+    if len(v) != 2 or v == b'\0\0':
+        raise Bad('bad RTSP port')
+    return struct.unpack('>H', v)[0]
+
+
+def vendor_extension(host, addrs):
+    """Body of the WSC vendor extension that says 'reach me over the network'."""
+    host = host.split('.')[0].encode('ascii')
+
+    def attr(i, v):
+        return struct.pack('>HH', i, len(v)) + v
+    out = b'\x00\x01\x37' + attr(0x2001, b'\x05') + attr(0x2002, host)
+    for a in addrs:
+        out += attr(0x2005, a.encode('ascii'))
+    return out
+
+
+def wfd_ie():
+    # Device information: primary sink, available for a session; RTSP port;
+    # 300 Mbit/s maximum.
+    return struct.pack('>BHHHH', 0, 6, 0x0011, RTSP_PORT, 300)
+
+
+# ---- Wi-Fi Display over RTSP ---------------------------------------------------
+
+# Progressive CEA modes up to 1080p60: bit numbers from the WFD table.
+CEA = sum(1 << b for b in (0, 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16))
+
+
+def our_params(name, rtp_port):
+    return {
+        # native 1080p60; one H.264 codec: constrained high profile, level 4.2
+        'wfd_video_formats':
+            '40 00 02 10 %08x 00000000 00000000 00 0000 0000 00 none none' % CEA,
+        'wfd_audio_codecs': 'AAC 00000001 00',
+        'wfd_client_rtp_ports': 'RTP/AVP/UDP;unicast %d 0 mode=play' % rtp_port,
+        'wfd_content_protection': 'none',
+        'wfd_display_edid': 'none',
+        'wfd_coupled_sink': 'none',
+        'wfd_uibc_capability': 'none',
+        'wfd_connector_type': '05',
+        'wfd_idr_request_capability': '1',
+        'intel_friendly_name': re.sub(r'[^\x20-\x7e]', '?', name),
+    }
+
+
+def answer_params(body, mine):
+    """M3: the sender lists parameter names; anything unknown is 'none'."""
+    names = [l.split(':')[0].strip() for l in body.splitlines() if l.strip()]
+    return ''.join('%s: %s\r\n' % (n, mine.get(n, 'none')) for n in names)
+
+
+def parse_params(body):
+    out = {}
+    for l in body.splitlines():
+        k, sep, v = l.partition(':')
+        if sep:
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+async def read_rtsp(reader):
+    """-> (start line, headers, body), or None at end of stream."""
+    line = b''
+    while not line.strip():
+        line = await reader.readline()
+        if not line:
+            return None
+    start, headers = line.decode('utf-8', 'replace').strip(), {}
+    while True:
+        line = await reader.readline()
+        if not line:
+            return None
+        if not line.strip():
+            break
+        if len(headers) > 60:
+            raise Bad('too many headers')
+        k, _, v = line.decode('utf-8', 'replace').partition(':')
+        headers[k.strip().lower()] = v.strip()
+    n = headers.get('content-length', '0')
+    if not n.isdigit() or int(n) > 65536:
+        raise Bad('bad Content-Length')
+    body = await reader.readexactly(int(n)) if int(n) else b''
+    return start, headers, body.decode('utf-8', 'replace')
+
+
+class Rtsp:
+    """The receiver's end of one WFD session. Runs until either side ends it."""
+
+    def __init__(self, reader, writer, name, rtp_port, on_play=None):
+        self.r, self.w = reader, writer
+        self.name, self.rtp_port, self.on_play = name, rtp_port, on_play
+        self.cseq, self.pending = 0, {}
+        self.url = 'rtsp://localhost/wfd1.0/streamid=0'
+        self.session = None
+        self.playing = False
+        self.timeout = 60
+
+    def send(self, start, headers, body=''):
+        lines = [start] + ['%s: %s' % h for h in headers]
+        if body:
+            lines += ['Content-Type: text/parameters', 'Content-Length: %d' % len(body.encode())]
+        text = '\r\n'.join(lines) + '\r\n\r\n' + body
+        trace('>>', text)
+        self.w.write(text.encode())
+
+    def request(self, method, url, headers=(), body=''):
+        self.cseq += 1
+        self.pending[self.cseq] = method
+        h = [('CSeq', self.cseq)] + list(headers)
+        if self.session and method != 'SETUP':
+            h.append(('Session', self.session))
+        self.send('%s %s RTSP/1.0' % (method, url), h, body)
+
+    def request_idr(self):
+        if self.playing:
+            self.request('SET_PARAMETER', self.url, body='wfd_idr_request\r\n')
+
+    def teardown(self):
+        if self.session:
+            self.request('TEARDOWN', self.url)
+
+    async def run(self):
+        while True:
+            m = await asyncio.wait_for(read_rtsp(self.r), self.timeout + 10)
+            if m is None:
+                return 'the sender closed the connection'
+            start, headers, body = m
+            trace('<<', '%s | %s | %s' % (start, headers, body))
+            if start.startswith('RTSP/'):
+                done = self.on_reply(start, headers)
+            else:
+                done = self.on_request(start, headers, body)
+            await self.w.drain()
+            if done:
+                return done
+
+    def on_request(self, start, headers, body):
+        method = start.split(' ')[0]
+        ok, seq = 'RTSP/1.0 200 OK', ('CSeq', headers.get('cseq', '0'))
+        if method == 'OPTIONS':                                     # M1, then our M2
+            self.send(ok, [seq, ('Public', 'org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER')])
+            self.request('OPTIONS', '*', [('Require', 'org.wfa.wfd1.0')])
+        elif method == 'GET_PARAMETER':                             # M3; no body = keep-alive
+            self.send(ok, [seq], answer_params(body, our_params(self.name, self.rtp_port)))
+        elif method == 'SET_PARAMETER':                             # M4, M5 and later changes
+            p = parse_params(body)
+            url = p.get('wfd_presentation_url', '').split(' ')[0]
+            if url.startswith('rtsp://'):
+                self.url = url
+            if 'wfd_video_formats' in p:
+                log('video format:', p['wfd_video_formats'])
+            self.send(ok, [seq])
+            return self.on_trigger(p.get('wfd_trigger_method', '').upper())
+        elif method == 'TEARDOWN':
+            self.send(ok, [seq])
+            return 'the sender stopped'
+        else:
+            self.send('RTSP/1.0 501 Not Implemented', [seq])
+
+    def on_trigger(self, what):
+        if what == 'SETUP':
+            self.request('SETUP', self.url,
+                         [('Transport', 'RTP/AVP/UDP;unicast;client_port=%d' % self.rtp_port)])
+        elif what in ('PLAY', 'PAUSE', 'TEARDOWN'):
+            self.request(what, self.url)
+            self.playing = self.playing and what == 'PLAY'
+
+    def on_reply(self, start, headers):
+        cseq = headers.get('cseq', '')
+        method = self.pending.pop(int(cseq) if cseq.isdigit() else -1, None)
+        code = (start.split(' ') + [''])[1]
+        if code != '200':
+            # A refused key-frame request is harmless; anything else is fatal.
+            if method in ('SETUP', 'PLAY'):
+                return '%s refused: %s' % (method, start)
+            return
+        if method == 'SETUP':
+            sid, _, rest = headers.get('session', '').partition(';')
+            m = re.search(r'timeout\s*=\s*(\d+)', rest)
+            self.session = sid.strip()
+            self.timeout = min(int(m.group(1)), 600) if m else 60
+            self.request('PLAY', self.url)
+        elif method == 'PLAY':
+            self.playing = True
+            if self.on_play:
+                self.on_play()
+        elif method == 'TEARDOWN':
+            return 'stopped'
+
+
+# ---- RTP -----------------------------------------------------------------------
+
+def rtp_payload(pkt):
+    """-> (sequence, payload) or None."""
+    if len(pkt) < 12 or pkt[0] >> 6 != 2:
+        return None
+    p = 12 + 4 * (pkt[0] & 15)
+    if pkt[0] & 0x10:
+        if len(pkt) < p + 4:
+            return None
+        p += 4 + 4 * struct.unpack('>H', pkt[p + 2:p + 4])[0]
+    end = len(pkt) - (pkt[-1] if pkt[0] & 0x20 else 0)
+    return (struct.unpack('>H', pkt[2:4])[0], pkt[p:end]) if p < end else None
+
+
+class Reorder:
+    """Puts late packets back in place; gives up on one after `depth` others."""
+
+    def __init__(self, depth=32):
+        self.depth, self.next, self.held, self.lost = depth, None, {}, 0
+
+    def push(self, seq, data):
+        if self.next is None:
+            self.next = seq
+        ahead = (seq - self.next) & 0xffff
+        if ahead >= 0x8000:
+            return []                        # already given up on
+        self.held[seq] = data
+        out = []
+        if len(self.held) > self.depth:
+            first = min(self.held, key=lambda s: (s - self.next) & 0xffff)
+            self.lost += (first - self.next) & 0xffff
+            self.next = first
+        while self.next in self.held:
+            out.append(self.held.pop(self.next))
+            self.next = (self.next + 1) & 0xffff
+        return out
+
+
+class Feed(threading.Thread):
+    """Writes to the player, which reads nothing while it starts up: without a
+    queue in between, the socket overflows and the first seconds are damaged."""
+
+    def __init__(self, command, limit=16 << 20):
+        super().__init__(daemon=True)
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE)
+        self.q, self.size, self.limit, self.dropped = queue.SimpleQueue(), 0, limit, 0
+        self.lock = threading.Lock()
+        self.start()
+
+    def put(self, data):
+        with self.lock:
+            if self.size + len(data) > self.limit:
+                self.dropped += 1            # the player has hung; do not eat memory
+                return
+            self.size += len(data)
+        self.q.put(data)
+
+    def run(self):
+        try:
+            while True:
+                data = self.q.get()
+                if data is None:
+                    break
+                self.proc.stdin.write(data)
+                if self.q.empty():
+                    self.proc.stdin.flush()
+                with self.lock:
+                    self.size -= len(data)
+        except OSError:
+            pass                             # gone; Player notices by poll()
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+
+    def close(self):
+        self.q.put(None)
+        try:
+            self.proc.wait(1.5)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(1.5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+class Player(threading.Thread):
+    """RTP from one sender -> the player's stdin. A thread, so the video never waits on RTSP."""
+
+    def __init__(self, sender, command, on_loss, on_close):
+        super().__init__(daemon=True)
+        self.sender, self.on_loss, self.on_close = sender, on_loss, on_close
+        self.command = command
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        self.sock.settimeout(0.5)
+        while True:                          # RTP ports are even by convention
+            self.sock.bind(('0.0.0.0', 0))
+            self.port = self.sock.getsockname()[1]
+            if self.port % 2 == 0:
+                break
+            self.sock.close()
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+            self.sock.settimeout(0.5)
+        self.stop = threading.Event()
+        self.packets = self.bytes = 0
+        self.order = Reorder()
+
+    def run(self):
+        feed, asked, why = None, 0.0, None
+        try:
+            while not self.stop.is_set():
+                if feed and feed.proc.poll() is not None:
+                    why = 'the window was closed'
+                    break
+                try:
+                    pkt, src = self.sock.recvfrom(65536)
+                except socket.timeout:
+                    continue
+                got = rtp_payload(pkt) if src[0] == self.sender else None
+                if not got:
+                    continue
+                if feed is None:
+                    feed = Feed(self.command)
+                self.packets += 1
+                self.bytes += len(got[1])
+                lost = self.order.lost
+                for data in self.order.push(*got):
+                    feed.put(data)
+                # Without a fresh key frame a loss smears until the next one.
+                if self.order.lost != lost and time.monotonic() - asked > 1:
+                    asked = time.monotonic()
+                    self.on_loss()
+        except OSError as e:
+            why = str(e)
+        finally:
+            self.sock.close()
+            if feed:
+                feed.close()
+                if feed.dropped:
+                    log('the player fell behind: %d packets thrown away' % feed.dropped)
+        if why and not self.stop.is_set():
+            self.on_close(why)
+
+
+# ---- the receiver --------------------------------------------------------------
+
+# name: (options, full screen, title option)
+PLAYERS = {
+    'mpv': (['--no-config', '--profile=low-latency', '--hwdec=vaapi', '--vd-lavc-threads=4',
+             '--demuxer-lavf-format=mpegts', '--force-window=yes', '--no-terminal'], '--fullscreen', '--title='),
+    'vlc': (['--quiet', '--no-one-instance', '--play-and-exit', '--no-video-title-show', '--file-caching=200',
+             '--demux=ts'], '--fullscreen', '--meta-title='),
+    'mplayer': (['-really-quiet', '-noconsolecontrols', '-nocache', '-demuxer', 'lavf'], '-fs', '-title'),
+}
+
+
+def player_command(player, sender, fullscreen=False):
+    """A known player's name, or any command that reads MPEG-TS on stdin."""
+    if player not in PLAYERS:
+        return shlex.split(player)
+    options, fs, title = PLAYERS[player]
+    title = [title + 'net-mira: ' + sender] if title.endswith('=') else [title, 'net-mira: ' + sender]
+    return [player] + options + ([fs] if fullscreen else []) + title + ['-']
+
+
+class Receiver:
+    def __init__(self, opt):
+        self.opt = opt
+        self.sessions = {}                   # (address, source id) -> (name, end, task)
+        self.allow = [ipaddress.ip_network(a, strict=False) for a in opt.allow]
+
+    def permitted(self, addr):
+        a = ipaddress.ip_address(addr)
+        return a.is_private if not self.allow else any(a in n for n in self.allow)
+
+    async def on_connect(self, reader, writer):
+        """Port 7250. Windows keeps this open for the session and says stop on it."""
+        peer = writer.get_extra_info('peername')[0]
+        task = key = None
+        try:
+            if not self.permitted(peer):
+                log('refused', peer, '(not allowed)')
+                return
+            while True:
+                head = await reader.readexactly(2)
+                size = struct.unpack('>H', head)[0]
+                if not 4 <= size <= 4096:
+                    raise Bad('message size %d' % size)
+                msg = head + await reader.readexactly(size - 2)
+                trace('<< %s :7250' % peer, msg.hex())
+                command, tlvs = parse_mice(msg)
+                if command == SOURCE_READY:
+                    key, port = (peer, tlvs.get(TLV_SOURCE_ID)), rtsp_port(tlvs)
+                    while key in self.sessions:          # the same sender starting afresh
+                        _, end, old = self.sessions[key]
+                        end('the sender connected again')
+                        await asyncio.wait({old})
+                    if len(self.sessions) >= self.opt.max:
+                        log('refused', peer, '- already showing', len(self.sessions))
+                        return
+                    over = asyncio.get_running_loop().create_future()
+
+                    def end(why, over=over):
+                        if not over.done():
+                            over.set_result(why)
+                    name = friendly_name(tlvs)
+                    task = asyncio.create_task(self.session(key, port, name, over, end))
+                    self.sessions[key] = (name, end, task)
+                elif command == STOP_PROJECTION:
+                    log(friendly_name(tlvs), 'asked to stop')
+                    # A new connection may only stop the sender it comes from.
+                    which = (peer, tlvs.get(TLV_SOURCE_ID))
+                    if which not in self.sessions:
+                        which = key
+                    if which in self.sessions:
+                        self.sessions[which][1]('the sender stopped')
+                    return
+                else:
+                    raise Bad('unexpected message type %d' % command)
+        except asyncio.IncompleteReadError:
+            pass                             # closed; the RTSP side decides
+        except (Bad, OSError) as e:
+            log('dropped', peer, '-', e)
+        finally:
+            if task:
+                await task
+            writer.close()
+
+    async def session(self, key, port, name, over, end):
+        loop, peer = asyncio.get_running_loop(), key[0]
+        player = rtsp = writer = None
+        log('%s (%s) is connecting' % (name, peer))
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(peer, port), 10)
+            player = Player(peer, player_command(self.opt.player, name, self.opt.fullscreen),
+                            lambda: loop.call_soon_threadsafe(rtsp.request_idr),
+                            lambda why: loop.call_soon_threadsafe(end, why))
+            rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name))
+            player.start()
+            talk = asyncio.create_task(rtsp.run())
+            await asyncio.wait({talk, over}, return_when=asyncio.FIRST_COMPLETED)
+            if talk.done():
+                why = talk.result()
+            else:
+                why = over.result()
+                rtsp.teardown()
+                try:
+                    await asyncio.wait_for(talk, 2)
+                except Exception:
+                    talk.cancel()
+        except asyncio.TimeoutError:
+            why = 'no answer from the sender'
+        except (Bad, OSError, asyncio.IncompleteReadError) as e:
+            why = str(e) or type(e).__name__
+        finally:
+            if player:
+                player.stop.set()
+                if player.is_alive():
+                    await loop.run_in_executor(None, player.join, 4)
+            if writer:
+                writer.close()
+            del self.sessions[key]
+        log('%s: ended - %s%s' % (name, why, '; %d packets, %.1f MB, %d lost' % (
+            player.packets, player.bytes / 1e6, player.order.lost) if player else ''))
+
+    async def serve(self):
+        server = await asyncio.start_server(self.on_connect, '0.0.0.0', self.opt.port)
+        avahi = None
+        if not self.opt.no_mdns:
+            if shutil.which('avahi-publish'):
+                avahi = subprocess.Popen(
+                    ['avahi-publish', '-s', self.opt.name, '_display._tcp', str(self.opt.port),
+                     'container_id={%s}' % uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname())],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                log('no avahi-publish (avahi-utils): not announced by mDNS')
+        log('"%s" is ready on port %d' % (self.opt.name, self.opt.port))
+        stop = asyncio.Event()
+        for s in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().add_signal_handler(s, stop.set)
+        try:
+            await stop.wait()
+            running = list(self.sessions.values())
+            for _, end, _ in running:
+                end('net-mira is closing')
+            if running:
+                await asyncio.wait({task for _, _, task in running}, timeout=6)
+        finally:
+            server.close()
+            if avahi:
+                avahi.terminate()
+
+
+# ---- the advertiser ------------------------------------------------------------
+
+def receiver_state(tcp_table, port=MICE_PORT):
+    """From /proc/net/tcp: 'off', 'idle' or 'busy'."""
+    listening = busy = False
+    for l in tcp_table.splitlines()[1:]:
+        f = l.split()
+        if len(f) > 3 and int(f[1].split(':')[1], 16) == port:
+            listening |= f[3] == '0A'
+            busy |= f[3] == '01'
+    return 'busy' if listening and busy else 'idle' if listening else 'off'
+
+
+def lan_addrs(ip_output, wifi, is_hardware):
+    """Our addresses on real cards (not VPNs or containers), the WiFi one first."""
+    found = re.findall(r'^\d+: (\S+)\s+inet ([\d.]+)/', ip_output, re.M)
+    return [a for d, a in found if d == wifi] + [a for d, a in found if d != wifi and is_hardware(d)]
+
+
+class Advertiser:
+    BUS = 'fi.w1.wpa_supplicant1'
+    ROOT = '/fi/w1/wpa_supplicant1'
+    P2P = BUS + '.Interface.P2PDevice'
+
+    def __init__(self, opt):
+        from gi.repository import Gio, GLib
+        self.V, self.opt = GLib.Variant, opt
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        self.path = self.find()
+        self.old_ies = self.get(self.ROOT, self.BUS, 'WFDIEs')
+        c = self.get(self.path, self.P2P, 'P2PDeviceConfig')
+        self.old = {k: c[k] for k in ('DeviceName', 'PrimaryDeviceType') if k in c}
+
+    def call(self, path, iface, method, args=None):
+        return self.bus.call_sync(self.BUS, path, iface, method, args, None, 0, 5000, None).unpack()
+
+    def get(self, path, iface, prop):
+        return self.call(path, 'org.freedesktop.DBus.Properties', 'Get', self.V('(ss)', (iface, prop)))[0]
+
+    def set(self, path, iface, prop, value):
+        self.call(path, 'org.freedesktop.DBus.Properties', 'Set', self.V('(ssv)', (iface, prop, value)))
+
+    def find(self):
+        for p in self.get(self.ROOT, self.BUS, 'Interfaces'):
+            name = self.get(p, self.BUS + '.Interface', 'Ifname')
+            if self.opt.device in (None, name):
+                try:
+                    self.get(p, self.P2P, 'P2PDeviceConfig')
+                    self.dev = name
+                    return p
+                except Exception:
+                    continue
+        raise SystemExit('net-mira: no WiFi interface here can do WiFi Direct')
+
+    def config(self, name, kind, ext):
+        d = {'DeviceName': self.V('s', name), 'VendorExtension': self.V('aay', ext)}
+        if kind:
+            d['PrimaryDeviceType'] = self.V('ay', bytes(kind))
+        self.set(self.path, self.P2P, 'P2PDeviceConfig', self.V('a{sv}', d))
+
+    def listen(self, state):
+        every = self.opt.every * (4 if state == 'busy' else 1)
+        a = {} if state == 'off' else {'period': self.V('i', self.opt.listen), 'interval': self.V('i', every)}
+        self.call(self.path, self.P2P, 'ExtendedListen', self.V('(a{sv})', (a,)))
+
+    def addrs(self):
+        out = subprocess.run(['ip', '-o', '-4', 'addr', 'show', 'scope', 'global'],
+                             capture_output=True, text=True).stdout
+        return lan_addrs(out, self.dev, lambda d: os.path.exists('/sys/class/net/%s/device' % d))
+
+    def run(self):
+        on, addrs = 'off', None
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        log('watching for a receiver on this host (%s)' % self.dev)
+        try:
+            while True:
+                with open('/proc/net/tcp') as f:
+                    want = receiver_state(f.read())
+                now = self.addrs()
+                want = want if now else 'off'
+                if want != 'off' and (on == 'off' or now != addrs):
+                    self.set(self.ROOT, self.BUS, 'WFDIEs', self.V('ay', wfd_ie()))
+                    # 7-0050F204-1: display / television
+                    self.config(self.opt.name[:32], bytes.fromhex('00070050f2040001'),
+                                [vendor_extension(socket.gethostname(), now)])
+                    self.listen(want)
+                    on, addrs = want, now
+                    log('advertising "%s" at %s' % (self.opt.name, ', '.join(now)))
+                elif want != on:
+                    self.listen(want)
+                    on = want
+                    log('advertising', {'off': 'paused', 'idle': 'normally', 'busy': 'less often'}[want])
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if on != 'off':
+                self.listen('off')
+            self.config(self.old.get('DeviceName', ''), self.old.get('PrimaryDeviceType'), [])
+            self.set(self.ROOT, self.BUS, 'WFDIEs', self.V('ay', bytes(self.old_ies)))
+            log('advertising off')
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='net-mira', description='Miracast receiver (over the network; see the file header).')
+    ap.add_argument('mode', nargs='?', choices=('receive', 'advertise'), default='receive')
+    ap.add_argument('--name', default=socket.gethostname().split('.')[0], help='name shown to senders')
+    ap.add_argument('--allow', action='append', default=[], metavar='CIDR',
+                    help='only accept senders from here (repeatable; default: any private address)')
+    ap.add_argument('--max', type=int, default=4, metavar='N', help='show at most N senders at once (default 4)')
+    ap.add_argument('--fullscreen', action='store_true', help='start full screen (f toggles it; known players only)')
+    ap.add_argument('-v', '--verbose', action='store_true', help='log every message')
+    ap.add_argument('--no-mdns', action='store_true', help='do not announce _display._tcp')
+    ap.add_argument('--port', type=int, default=MICE_PORT, help=argparse.SUPPRESS)
+    ap.add_argument('--player', help='mpv, vlc, mplayer (default: the first one installed), or a command reading MPEG-TS on stdin')
+    g = ap.add_argument_group('advertise')
+    g.add_argument('--device', help='WiFi interface (default: the first that can)')
+    g.add_argument('--listen', type=int, default=150, metavar='MS', help='listen this long ... (default 150)')
+    g.add_argument('--every', type=int, default=500, metavar='MS', help='... this often (default 500)')
+    opt = ap.parse_args()
+    global VERBOSE
+    VERBOSE = opt.verbose
+    if opt.mode == 'advertise':
+        from gi.repository import GLib
+        try:
+            return Advertiser(opt).run()
+        except GLib.Error as e:
+            raise SystemExit('net-mira: cannot advertise (needs root or group netdev): %s' % e.message)
+    opt.player = opt.player or next((p for p in PLAYERS if shutil.which(p)), 'mpv')
+    program = (player_command(opt.player, '') or [''])[0]
+    if not shutil.which(program):
+        raise SystemExit('net-mira: no such player: %s' % program)
+    try:
+        asyncio.run(Receiver(opt).serve())
+    except OSError as e:
+        raise SystemExit('net-mira: %s' % e)
+
+
+if __name__ == '__main__':
+    main()
