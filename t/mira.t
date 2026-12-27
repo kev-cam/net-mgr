@@ -111,6 +111,8 @@ eq(r.push(2, 'late'), [], 'too-late packet dropped')
 row = '  0: 00000000:1C52 00000000:0000 %s x'
 eq([m.receiver_state('h\n' + '\n'.join(row % s for s in st)) for st in ((), ('0A',), ('0A', '01'))],
    ['off', 'idle', 'busy'], 'receiver state from /proc/net/tcp')
+eq([m.is_joining(*a) for a in (('completed', ['n']), ('disconnected', ['n']), ('scanning', ['n']), ('inactive', []))],
+   [False, True, True, False], 'quiet while the WiFi is joining, not when it is unused')
 
 
 eq(m.player_command('vlc', 'a b', True)[-3:], ['--fullscreen', '--meta-title=net-mira: a b', '-'], 'vlc command')

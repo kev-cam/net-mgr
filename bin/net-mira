@@ -730,6 +730,12 @@ def lan_addrs(ip_output, wifi, is_hardware):
     return [a for d, a in found if d == wifi] + [a for d, a in found if d != wifi and is_hardware(d)]
 
 
+def is_joining(state, networks):
+    # NetworkManager hands over a network only while it wants to be on it, so with
+    # none the WiFi is just unused and free to announce.
+    return bool(networks) and state != 'completed'
+
+
 class Advertiser:
     BUS = 'fi.w1.wpa_supplicant1'
     ROOT = '/fi/w1/wpa_supplicant1'
@@ -776,6 +782,11 @@ class Advertiser:
         a = {} if state == 'off' else {'period': self.V('i', self.opt.listen), 'interval': self.V('i', every)}
         self.call(self.path, self.P2P, 'ExtendedListen', self.V('(a{sv})', (a,)))
 
+    def joining(self):
+        """Trying to join a network? Listening then holds up the scan, and the join fails."""
+        i = self.BUS + '.Interface'
+        return is_joining(self.get(self.path, i, 'State'), self.get(self.path, i, 'Networks'))
+
     def addrs(self):
         out = subprocess.run(['ip', '-o', '-4', 'addr', 'show', 'scope', 'global'],
                              capture_output=True, text=True).stdout
@@ -793,13 +804,17 @@ class Advertiser:
     def run(self):
         if self.opt.host:
             self.host_addrs = sorted({i[4][0] for i in socket.getaddrinfo(self.opt.host, None, socket.AF_INET)})
-        on, addrs, told = 'off', None, 0.0
+        on, addrs, told, want, probed = 'off', None, 0.0, 'off', None
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         log('watching for a receiver on %s (%s)' % (self.opt.host or 'this host', self.dev))
         try:
             while True:
-                if self.opt.host:
-                    want, now = self.probe(), self.host_addrs
+                if self.joining():
+                    want, now, probed = 'off', addrs, None
+                elif self.opt.host:
+                    now = self.host_addrs
+                    if probed is None or time.monotonic() - probed >= 5:
+                        want, probed = self.probe(), time.monotonic()
                 else:
                     with open('/proc/net/tcp') as f:
                         want = receiver_state(f.read())
@@ -821,7 +836,7 @@ class Advertiser:
                     self.listen(want)
                     on = want
                     log('advertising', {'off': 'paused', 'idle': 'normally', 'busy': 'less often'}[want])
-                time.sleep(5 if self.opt.host else 1)
+                time.sleep(1)
         except KeyboardInterrupt:
             pass
         finally:
