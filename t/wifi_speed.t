@@ -119,7 +119,7 @@ case "$*" in
     echo 'u-home:802-11-wireless:home:7'; echo 'u-old:802-11-wireless:net-wifi-speed best:8'; echo 'u-e:802-3-ethernet:e:50' ;;
 *"clone uuid"*) [ "$6" = u-sc ] || exit 9 ;;
 *"modify id net-wifi-speed-new-"*802-11-wireless.bssid*) echo "$8" >"$NWS_T/pin" ;;
-*"up id net-wifi-speed-new-"*) echo "scorpius $(cat "$NWS_T/pin")" >"$NWS_T/on" ;;
+*"up id net-wifi-speed-new-"*) [ -e "$NWS_T/miss" ] && { rm "$NWS_T/miss"; echo "Error: Timeout expired"; exit 3; }; echo "scorpius $(cat "$NWS_T/pin")" >"$NWS_T/on" ;;
 *"clone --temporary uuid"*) echo "$7" >"$NWS_T/tmp" ;;
 *"modify --temporary id"*) [ "$8" = 802-11-wireless.bssid ] && echo "$9" >"$NWS_T/pin" ;;
 *"up id net-wifi-speed-"*) case "$(cat "$NWS_T/tmp")" in
@@ -249,6 +249,10 @@ put('on', "home 00:00:00:00:00:01\n");
     unlike get('log'), qr/delete uuid u-old/, '... keeping the previous best';
     like get('log'), qr/up uuid u-home.*delete id net-wifi-speed-new-/s, '... dropping the new profile after restoring';
 }
+put('miss', '');
+($rc, $out, $err) = go('--stay');
+is get('on'), "scorpius 00:00:00:00:00:0B\n", '--stay: one missed join is tried again';
+put('on', "home 00:00:00:00:00:01\n");
 ($rc) = go('--stay', '--prioritize');
 is $rc, 2, '--stay and --prioritize exclude each other';
 

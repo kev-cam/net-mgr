@@ -390,7 +390,11 @@ sub stay {
                [qw(modify id), $new, '802-11-wireless.bssid', uc $r->{bssid}, 'connection.interface-name', $s->{dev},
                 qw(connection.autoconnect yes connection.autoconnect-priority), $top < 999 ? $top + 1 : 999],
                [qw(up id), $new, 'ifname', $s->{dev}]) {
-        ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, 'connection', @$c);
+        # One missed join is common, and here it would waste the whole run.
+        for my $try (1 .. ($c->[0] eq 'up' ? 2 : 1)) {
+            ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, 'connection', @$c);
+            last unless $rc;
+        }
         if ($rc) { $err = main::first_line($out) || "nmcli exit $rc"; last }
     }
     $err //= 'joined it, but the server does not answer' unless $works->();
@@ -440,7 +444,8 @@ sub restore {
     my ($s) = @_;
     my ($out, $rc);
     if ($s->{orig}) {
-        ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, qw(connection up uuid), $s->{orig},
+        # Not pinned to an AP, so NetworkManager may need to try more than one.
+        ($out, $rc) = main::run('nmcli', '-w', 3 * $main::opt{wait}, qw(connection up uuid), $s->{orig},
                                 'ifname', $s->{dev});
     } else {
         ($out, $rc) = main::run(qw(nmcli device disconnect), $s->{dev});
@@ -670,7 +675,8 @@ sub iperf_once {
         my @after = $be->counters;
         $r = $v3 ? parse_iperf($out) : parse_iperf2($out);
         if ($r->{error}) {
-            last unless $r->{error} =~ /busy/i && $try < 4;
+            # The server also drops a client now and then; that says nothing about the link.
+            last unless $r->{error} =~ /busy|control message|reset by peer/i && $try < 4;
             sleep 3;
             next;
         }
