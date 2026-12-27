@@ -33,7 +33,9 @@
 #          on that. 2.0.5 is not bound to an address either: its -B also claims
 #          local port 5001 and the next run fails.
 #
-# The original connection is restored at the end, on error, and on ^C.
+# The original connection is restored at the end, on error, and on ^C. With
+# --stay the winner is kept instead, unless the run was cut short or the winner
+# does not work when joined again.
 
 use strict;
 use warnings;
@@ -65,6 +67,11 @@ Usage:
   -P, --parallel N   parallel TCP streams (default 1)
       --by WHAT      rank by total (down+up, default), down or up
   -d, --device DEV   WiFi interface (default: the connected one, else the first)
+      --stay         move to the fastest link and stay there, also after a reboot.
+                     Linux: adds a profile "net-wifi-speed best" pinned to that
+                     AP; your own profiles are untouched and serve as fallback,
+                     and deleting it undoes this. Windows: puts the network
+                     first in its list; Windows still picks the AP
       --prioritize   Linux only: afterwards, set each measured profile's
                      NetworkManager autoconnect priority, fastest highest
       --wait N       seconds to allow for joining a link (default 25)
@@ -359,8 +366,42 @@ sub check_rights {
     my ($s) = @_;
     die "NetworkManager will not let this user change links; run it with sudo\n"
         unless $s->may('network-control');
-    die "NetworkManager will not let this user change priorities; run it with sudo\n"
-        if $main::opt{prioritize} && !$s->may('settings.modify.system');
+    die "NetworkManager will not let this user change profiles; run it with sudo\n"
+        if ($main::opt{prioritize} || $main::opt{stay}) && !$s->may('settings.modify.system');
+    return;
+}
+
+our $BEST = 'net-wifi-speed best';
+
+# Keep the winner in a saved profile of its own. The previous one is removed only
+# once the new link is proven, so a failure leaves everything as it was.
+sub stay {
+    my ($s, $r, $works) = @_;
+    my ($out, $rc) = main::run(qw(nmcli -t -f UUID,TYPE,NAME,AUTOCONNECT-PRIORITY connection show));
+    my ($top, @old) = (0);
+    for (map { [ main::nm_split($_) ] } split /\n/, $out) {
+        next unless ($_->[1] // '') eq '802-11-wireless';
+        if ($_->[2] eq $BEST) { push @old, $_->[0] }
+        elsif ($_->[3] > $top) { $top = $_->[3] }
+    }
+    my $new = "net-wifi-speed-new-$$";
+    my $err;
+    for my $c ([qw(clone uuid), $r->{profile}, $new],
+               [qw(modify id), $new, '802-11-wireless.bssid', uc $r->{bssid}, 'connection.interface-name', $s->{dev},
+                qw(connection.autoconnect yes connection.autoconnect-priority), $top < 999 ? $top + 1 : 999],
+               [qw(up id), $new, 'ifname', $s->{dev}]) {
+        ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, 'connection', @$c);
+        if ($rc) { $err = main::first_line($out) || "nmcli exit $rc"; last }
+    }
+    $err //= 'joined it, but the server does not answer' unless $works->();
+    if (defined $err) {
+        # Back to the original first: deleting the active profile drops the link.
+        $s->{drop} = $new;
+        return $err;
+    }
+    main::run(qw(nmcli connection delete uuid), $_) for @old;
+    main::run(qw(nmcli connection modify id), $new, 'connection.id', $BEST);
+    main::run(qw(nmcli connection delete id), $s->{tmp}) if $s->{tmp};
     return;
 }
 
@@ -404,7 +445,7 @@ sub restore {
     } else {
         ($out, $rc) = main::run(qw(nmcli device disconnect), $s->{dev});
     }
-    main::run(qw(nmcli connection delete id), $s->{tmp}) if $s->{tmp};
+    main::run(qw(nmcli connection delete id), $_) for grep { defined } $s->{tmp}, $s->{drop};
     return $rc ? main::first_line($out) : undef;
 }
 
@@ -487,6 +528,16 @@ sub _connect {
 }
 
 sub join_link { my ($s, $t) = @_; return $s->_connect($t->{profile}) }
+
+sub stay {
+    my ($s, $r, $works) = @_;
+    my $err = $s->_connect($r->{profile});
+    return $err if defined $err;
+    return 'joined it, but the server does not answer' unless $works->();
+    my ($out, $rc) = main::run(qw(netsh.exe wlan set profileorder), "name=$r->{profile}",
+                               "interface=$s->{dev}", 'priority=1');
+    return $rc ? main::first_line($out) : undef;
+}
 
 # .NET, because it needs neither location permission nor CIM rights. The name
 # goes in by environment variable, never into the command text.
@@ -671,7 +722,7 @@ sub printable { my ($s) = @_; $s =~ s/[^\x20-\x7e\x80-\xff]/?/g; return $s }
 sub main {
     my %o;
     GetOptions(\%o, 'list|l', 'server|s=s', 'engine|e=s', 'port|p=i', 'time|t=i', 'parallel|P=i', 'rounds|r=i', 'by=s',
-               'device|d=s', 'wait=i', 'force', 'json', 'prioritize', 'help|h')
+               'device|d=s', 'wait=i', 'force', 'json', 'prioritize', 'stay', 'help|h')
         or do { print STDERR usage(); return 2 };
     if ($o{help}) { print usage(); return 0 }
     %opt = (%opt, %o);
@@ -681,6 +732,10 @@ sub main {
     }
     for (grep { defined $opt{$_} } qw(port time parallel wait rounds)) {
         if ($opt{$_} < 1) { print STDERR "net-wifi-speed: --$_ must be at least 1\n"; return 2 }
+    }
+    if ($opt{stay} && $opt{prioritize}) {
+        print STDERR "net-wifi-speed: use either --stay or --prioritize\n";
+        return 2;
     }
     if ($opt{by} !~ /^(?:total|down|up)$/) {
         print STDERR "net-wifi-speed: --by takes total, down or up\n";
@@ -763,16 +818,6 @@ sub main {
             1;
         } or print STDERR "\nnet-wifi-speed: $@";
     }
-    {
-        # Restoring matters more than a second ^C.
-        local @SIG{qw(INT TERM HUP)} = ('IGNORE') x 3;
-        my $err = eval { $be->restore };
-        $err = first_line($@) if $@;
-        print STDERR defined $err
-            ? "net-wifi-speed: WARNING: original connection NOT restored: $err\n"
-            : "original connection restored\n";
-    }
-
     my @res = map { merge_rounds($opt{by}, @{ $by_link{$_} }) } sort keys %by_link;
     # Links must be compared on the same thing.
     if (my @nodown = grep { !$_->{error} && !defined $_->{down} } @res) {
@@ -781,6 +826,28 @@ sub main {
         $opt{by} = 'up' if $opt{by} eq 'total';
     }
     my @rank = rank($opt{by}, @res);
+    {
+        # Restoring matters more than a second ^C.
+        local @SIG{qw(INT TERM HUP)} = ('IGNORE') x 3;
+        my $stayed;
+        if ($opt{stay} && @rank && !$sig) {
+            my $err = eval { $be->stay($rank[0], sub { wait_server($rank[0]{server}) }) };
+            $err = first_line($@) if $@;
+            $stayed = !defined $err;
+            print STDERR $stayed
+                ? 'now on ' . printable($rank[0]{ssid}) . ", and staying there\n"
+                : "net-wifi-speed: could not stay on the fastest link: $err\n";
+        } elsif ($opt{stay}) {
+            print STDERR 'net-wifi-speed: not moving: '
+                . ($sig ? "interrupted\n" : "no link could be measured\n");
+        }
+        my $err = $stayed ? undef : eval { $be->restore };
+        $err = first_line($@) if $@;
+        print STDERR defined $err
+            ? "net-wifi-speed: WARNING: original connection NOT restored: $err\n"
+            : "original connection restored\n" unless $stayed;
+    }
+
     my @prio;
     if ($opt{prioritize} && $sig) {
         print STDERR "net-wifi-speed: interrupted, so priorities are unchanged\n";

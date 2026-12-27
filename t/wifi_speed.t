@@ -115,6 +115,11 @@ case "$*" in
     line scorpiusB 00:00:00:00:00:0E 60 5180
     line scorpiusX 00:00:00:00:00:0D 60 5180 ;;
 *"up uuid u-home"*) echo 'home 00:00:00:00:00:01' >"$NWS_T/on" ;;
+*"-f UUID,TYPE,NAME,AUTOCONNECT-PRIORITY connection show"*)
+    echo 'u-home:802-11-wireless:home:7'; echo 'u-old:802-11-wireless:net-wifi-speed best:8'; echo 'u-e:802-3-ethernet:e:50' ;;
+*"clone uuid"*) [ "$6" = u-sc ] || exit 9 ;;
+*"modify id net-wifi-speed-new-"*802-11-wireless.bssid*) echo "$8" >"$NWS_T/pin" ;;
+*"up id net-wifi-speed-new-"*) echo "scorpius $(cat "$NWS_T/pin")" >"$NWS_T/on" ;;
 *"clone --temporary uuid"*) echo "$7" >"$NWS_T/tmp" ;;
 *"modify --temporary id"*) [ "$8" = 802-11-wireless.bssid ] && echo "$9" >"$NWS_T/pin" ;;
 *"up id net-wifi-speed-"*) case "$(cat "$NWS_T/tmp")" in
@@ -225,6 +230,28 @@ is scalar(() = get('log') =~ /clone --temporary uuid u-sc /g), 4, 'two rounds vi
 is scalar(() = get('log') =~ /clone /g), scalar(() = get('log') =~ /delete id /g), '... every temporary profile deleted';
 is scalar(() = get('log') =~ /up uuid u-home /g), 1, '... and restore once';
 
+($rc, $out, $err) = go('--stay');
+is $rc, 0, '--stay runs';
+is get('on'), "scorpius 00:00:00:00:00:0B\n", '... and ends on the fastest AP';
+like $err, qr/now on scorpius, and staying there/, '... saying so';
+unlike $err, qr/restored/, '... not claiming a restore';
+like get('log'), qr/bssid 00:00:00:00:00:0B .*autoconnect yes connection.autoconnect-priority 8$/m, '... pinned, above all other WiFi profiles';
+like get('log'), qr/delete uuid u-old\n.*connection\.id net-wifi-speed best/, '... replacing the previous best';
+unlike get('log'), qr/ modify uuid /, '... leaving saved profiles alone';
+put('on', "home 00:00:00:00:00:01\n");
+{
+    no warnings 'redefine';
+    my $calls = 0;
+    local *main::wait_server = sub { ++$calls <= 2 };
+    ($rc, $out, $err) = go('--stay');
+    is get('on'), "home 00:00:00:00:00:01\n", '--stay: winner no longer works, back to the original';
+    like $err, qr/could not stay.*\n.*original connection restored/, '... and says so';
+    unlike get('log'), qr/delete uuid u-old/, '... keeping the previous best';
+    like get('log'), qr/up uuid u-home.*delete id net-wifi-speed-new-/s, '... dropping the new profile after restoring';
+}
+($rc) = go('--stay', '--prioritize');
+is $rc, 2, '--stay and --prioritize exclude each other';
+
 put('wired', '');
 ($rc, $out, $err) = go();
 is $rc, 1, 'nothing counted when the bytes went over the wire';
@@ -282,6 +309,11 @@ is get('on'), 'my home', 'profile name with a space restored';
 
 ($rc, $out, $err) = go('--prioritize');
 is $rc, 2, '--prioritize refused on Windows';
+
+($rc, $out, $err) = go('--stay');
+isnt get('on'), 'my home', '--stay moves on Windows too';
+like get('log'), qr/set profileorder name=\Q@{[get('on')]}\E interface=Wi-Fi 2 priority=1/, '... and puts it first';
+put('on', 'my home');
 
 put('denied', '');
 ($rc, $out, $err) = go();
