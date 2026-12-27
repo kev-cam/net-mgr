@@ -117,6 +117,7 @@ eq([m.is_joining(*a) for a in (('completed', ['n']), ('disconnected', ['n']), ('
 
 eq(m.player_command('vlc', 'a b', True)[-3:], ['--fullscreen', '--meta-title=net-mira: a b', '-'], 'vlc command')
 eq(m.player_command('mplayer', 'x')[-3:], ['-title', 'net-mira: x', '-'], 'mplayer command')
+ok('--zoom=1' in m.player_command('vlc', 'x', zoom=1.0), 'vlc: a 1080p picture is half a 4K screen already')
 c = m.player_command('mpv', 'x', slot=1)
 ok('--geometry=50%x50%-0+0' in c and any('osc-visibility=always' in o for o in c) and '--fullscreen' not in c,
    'mpv starts half size with its controls, the second sender in another corner', c)

@@ -711,9 +711,10 @@ def managed():
     return out.returncode != 0 or 'window id' in out.stdout
 
 
-def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled=True):
+def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled=True, zoom=0.5):
     """A known player's name, or any command that reads MPEG-TS on stdin.
-    Not full screen means half the width and height, in corner number `slot`."""
+    Not full screen means half the width and height, in corner number `slot`;
+    VLC counts from the size of the video instead, so it needs that as `zoom`."""
     if player not in PLAYERS:
         return shlex.split(player)
     options, fs, small, title = PLAYERS[player]
@@ -722,6 +723,8 @@ def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled
     if player == 'mpv':
         small[0] += '' if titled else ',osc-windowcontrols=yes'
         small += ['--geometry=50%x50%' + CORNERS[slot % 4], '--force-media-title=' + sender]
+    elif player == 'vlc':
+        small = ['--zoom=%g' % zoom]
     return [player] + options + (fs if fullscreen else small) \
         + (placement(player, screen) if screen else []) + title + ['-']
 
@@ -805,7 +808,8 @@ class Receiver:
             self.slots[key] = slot
             player = Player(peer, player_command(self.opt.player, name, alone and self.opt.fullscreen,
                                                  screen if several > 1 else None, slot,
-                                                 self.opt.player != 'mpv' or managed()),
+                                                 self.opt.player != 'mpv' or managed(),
+                                                 0.5 * screen.w / shape[0] if screen else 0.5),
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
                             lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
             rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
