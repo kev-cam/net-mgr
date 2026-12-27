@@ -25,6 +25,7 @@
 #                         show it on the receiver at HOST (net-mira, or any that
 #                         takes Miracast over Infrastructure), with this desktop's
 #                         sound, until stopped (SIGTERM, Ctrl-C) at either end.
+#                         Of several addresses HOST has, one over a cable is used.
 #                         Needs ffmpeg, or GStreamer with x264enc. HOST connects
 #                         back to us (TCP 7236), so no NAT in between. Under
 #                         Cygwin it is the Windows desktop, or a window of it, of
@@ -48,6 +49,7 @@ import argparse
 import asyncio
 import collections
 import ctypes
+import fcntl
 import ipaddress
 import os
 import queue
@@ -61,6 +63,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import uuid
@@ -585,12 +588,42 @@ class Silence:
         return b''.join(out) + data[start:] if out else data
 
 
+def is_key(p):
+    """Does a key frame of the picture start in this TS packet?"""
+    i = 5 + p[4]
+    return bool(p[1] & 0x40 and p[3] & 0x20 and p[4] and p[5] & 0x40) and p[i:i + 3] == b'\0\0\1' and p[i + 3] >> 4 == 14
+
+
+class Fresh:
+    """Whatever waits while a player starts up is delay for as long as it plays:
+    it takes the first picture it gets for the present. So let nothing through
+    until open() is called, and then start with the next key frame."""
+
+    def __init__(self):
+        self.tables, self.until = {}, None
+
+    def open(self, patience=3):
+        self.until = time.monotonic() + patience
+
+    def push(self, data):
+        """-> what to pass on from here, or None while there is nothing."""
+        for i in range(0, len(data) - TS + 1, TS):
+            p = data[i:i + TS]
+            if self.until and (is_key(p) or time.monotonic() > self.until):
+                return b''.join(self.tables.values()) + data[i:]
+            pid = (p[1] & 31) << 8 | p[2]
+            if p[1] & 0x40 and p[3] >> 4 == 1 and p[4] == 0 and p[5] in (0, 2) and p[6] & 0x80:
+                self.tables[pid] = p         # what is in the stream: PAT, PMT
+        return None
+
+
 class Feed(threading.Thread):
     """Writes to the player, which reads nothing while it starts up: without a
     queue in between, the socket overflows and the first seconds are damaged."""
 
-    def __init__(self, command, limit=16 << 20):
+    def __init__(self, command, limit=16 << 20, fresh=False):
         super().__init__(daemon=True)
+        self.fresh = Fresh() if fresh else None
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE)
         self.q, self.size, self.limit, self.dropped = queue.SimpleQueue(), 0, limit, 0
         self.writing = None                  # when the piece now being written arrived
@@ -605,13 +638,36 @@ class Feed(threading.Thread):
             self.size += len(data)
         self.q.put((time.monotonic(), data))
 
+    def reading(self, since):
+        """Has the player taken all we wrote? (If that cannot be told: after 10 s.)"""
+        try:
+            left = struct.unpack('i', fcntl.ioctl(self.proc.stdin, termios.FIONREAD, b'1234'))[0]
+        except OSError:
+            left = 1
+        return not left or time.monotonic() - since > 10
+
     def run(self):
         try:
+            fresh, since = self.fresh, time.monotonic()
+            if fresh:                        # empty packets, to see when it starts to read
+                self.proc.stdin.write((b'\x47\x1f\xff\x10' + b'\xff' * (TS - 4)) * 40)
+                self.proc.stdin.flush()
             while True:
                 item = self.q.get()
                 if item is None:
                     break
-                self.writing, data = item
+                came, data = item
+                if fresh:
+                    if not fresh.until and self.reading(since):
+                        since = time.monotonic()
+                        fresh.open()
+                    size, data = len(data), fresh.push(data) if came >= since or not fresh.until else None
+                    with self.lock:
+                        self.size -= size - len(data or b'')
+                    if not data:
+                        continue
+                    fresh = None
+                self.writing = came
                 self.proc.stdin.write(data)
                 if self.q.empty():
                     self.proc.stdin.flush()
@@ -665,6 +721,7 @@ class Player(threading.Thread):
         self.stop = threading.Event()
         self.packets = self.bytes = 0
         self.pid = None                      # the player's
+        self.quick = False                   # little delay matters more than the first second
         self.order, self.quiet = Reorder(), Silence()
 
     def run(self):
@@ -687,7 +744,7 @@ class Player(threading.Thread):
                     feed, settled = None, False
                     self.on_loss()
                 if feed is None:
-                    feed, started = Feed(self.command), time.monotonic()
+                    feed, started = Feed(self.command, fresh=self.quick), time.monotonic()
                     self.pid = feed.proc.pid
                 settled = settled or time.monotonic() - started > 2 * self.patience
                 self.packets += 1
@@ -989,6 +1046,12 @@ PLAYERS = {
 }
 
 
+# A shorter buffer, which VLC must not lengthen by itself (it would, to a second),
+# and no frames held back to decode several at once. With less buffer than this
+# the sound breaks up.
+VLC_QUICK = ['--file-caching=100', '--clock-jitter=0', '--avcodec-threads=1']
+
+
 def placement(player, s):
     """Options that put the picture on screen s, when there are several. With no
     window manager VLC opens on the right screen but does not fill it."""
@@ -1006,15 +1069,18 @@ def managed():
     return out.returncode != 0 or 'window id' in out.stdout
 
 
-def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled=True, zoom=0.5):
+def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled=True, zoom=0.5, quick=False):
     """A known player's name, or any command that reads MPEG-TS on stdin.
     Not full screen means half the width and height, in corner number `slot`;
-    VLC counts from the size of the video instead, so it needs that as `zoom`."""
+    VLC counts from the size of the video instead, so it needs that as `zoom`.
+    quick: less delay, for a picture that is worked in."""
     if player not in PLAYERS:
         return shlex.split(player)
     options, fs, small, title = PLAYERS[player]
     title = [title + 'net-mira: ' + sender] if title.endswith('=') else [title, 'net-mira: ' + sender]
     small = list(small)
+    if quick and player == 'vlc':
+        options = [o for o in options if 'caching' not in o] + VLC_QUICK
     if player == 'mpv':
         small[0] += '' if titled else ',osc-windowcontrols=yes'
         small += ['--geometry=50%x50%' + CORNERS[slot % 4], '--force-media-title=' + sender]
@@ -1095,6 +1161,7 @@ class Receiver:
         def on_pointer(w, h):
             nonlocal mouse
             if not mouse:
+                player.command, player.quick = player_command(*how, quick=True), True     # (it starts with the video)
                 mouse = Pointer(lambda: player.pid, w, h, lambda t: loop.call_soon_threadsafe(rtsp.pointer, t))
                 mouse.start()
                 log('the mouse works in the picture')
@@ -1108,10 +1175,9 @@ class Receiver:
                 (screen.w, screen.h, screen.mm_w, screen.mm_h, hz) if screen else FULL_HD
             slot = min(set(range(self.opt.max)) - set(self.slots.values()))
             self.slots[key] = slot
-            player = Player(peer, player_command(self.opt.player, name, alone and self.opt.fullscreen,
-                                                 screen if several > 1 else None, slot,
-                                                 self.opt.player != 'mpv' or managed(),
-                                                 0.5 * screen.w / shape[0] if screen else 0.5),
+            how = (self.opt.player, name, alone and self.opt.fullscreen, screen if several > 1 else None, slot,
+                   self.opt.player != 'mpv' or managed(), 0.5 * screen.w / shape[0] if screen else 0.5)
+            player = Player(peer, player_command(*how),
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
                             lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
             rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
@@ -1359,7 +1425,7 @@ def capture_command(tool, display, source, shape, mode, sound):
         ! videoscale add-borders=true ! video/x-raw,format=I420,width=%d,height=%d,pixel-aspect-ratio=1/1
         ! x264enc tune=zerolatency speed-preset=veryfast bitrate=%d key-int-max=%d
         ! video/x-h264,profile=%s ! h264parse config-interval=-1 ! queue ! mux.
-        mpegtsmux name=mux alignment=7 ! fdsink fd=1 sync=false''' % (
+        mpegtsmux name=mux alignment=0 ! fdsink fd=1 sync=false''' % (
         fps, w, h, kbit, fps, profile if profile == 'high' else 'constrained-baseline')
     if sound:
         text += '''
@@ -1384,6 +1450,18 @@ def capture_tool():
     raise SystemExit('net-mira: projecting needs ffmpeg (or GStreamer with its x264enc, mpegtsmux and avenc_aac)')
 
 
+def hurry(data, ms):
+    """Whole TS packets with their clock (PCR) set `ms` later. GStreamer writes it
+    125 ms behind the picture, and a player waits that much longer to show it."""
+    out = bytearray(data)
+    for i in range(0, len(out), TS):
+        if out[i + 3] & 0x20 and out[i + 4] >= 7 and out[i + 5] & 0x10:
+            pcr = int.from_bytes(out[i + 6:i + 12], 'big')         # 33 bits at 90 kHz, 15 more
+            base = (pcr >> 15) + ms * 90 & (1 << 33) - 1
+            out[i + 6:i + 12] = (base << 15 | pcr & 0x7fff).to_bytes(6, 'big')
+    return bytes(out)
+
+
 class Capture(threading.Thread):
     """Runs the capture command and sends what it writes as RTP. A window that
     changes size gets a new command; the RTP numbering carries on."""
@@ -1397,6 +1475,7 @@ class Capture(threading.Thread):
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
         self.port, self.to = self.sock.getsockname()[1], to
         self.now = None                      # the shape being captured
+        self.quick = False                   # someone works in the picture
         self.seq, self.ssrc, self.packets = 0, os.urandom(4), 0
 
     def shape(self):
@@ -1411,6 +1490,8 @@ class Capture(threading.Thread):
         return window_shape(None, self.display)
 
     def send(self, data):
+        if self.quick and self.tool == 'gst':
+            data = hurry(data, 100)
         stamp = int(time.monotonic() * 90000) & 0xffffffff
         for i in range(0, len(data), 7 * TS):
             head = struct.pack('>BBHI', 0x80, 33, self.seq, stamp) + self.ssrc
@@ -1554,6 +1635,7 @@ class SourceRtsp(Rtsp):
             self.send(ok, [seq, ('Session', self.session)])
             if not self.playing:
                 self.playing = True
+                self.capture.quick = bool(self.hand)
                 self.capture.start()
                 log('projecting at %dx%d, %d frames a second%s%s' % (
                     *self.mode[:3], '' if self.sound else ', no sound', '; the mouse works there' if self.hand else ''))
@@ -1577,6 +1659,18 @@ def mice_message(command, name, source_id, port=None):
     return struct.pack('>HBB', len(body) + 4, 1, command) + body
 
 
+def addresses(host):
+    """The host's addresses: over a cable first, then over WiFi, then those
+    that are not on a network of ours."""
+    found = list(dict.fromkeys(a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)))
+
+    def rank(address):
+        route = x11('ip', '-4', 'route', 'get', address).split('\n')[0]
+        dev = re.search(r'\bdev (\S+)', route)
+        return 2 if ' via ' in route or not dev else int(os.path.exists('/sys/class/net/%s/wireless' % dev.group(1)))
+    return sorted(found, key=rank) if len(found) > 1 else found
+
+
 async def project(opt, host, source):
     """-> why it ended: text, or a Bad if it failed."""
     loop = asyncio.get_running_loop()
@@ -1593,9 +1687,19 @@ async def project(opt, host, source):
     for s in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(s, end, 'stopped here')
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, opt.port), 5)
-    except (OSError, asyncio.TimeoutError) as e:
-        return Bad('no Miracast receiver answers at %s port %d (%s)' % (host, opt.port, e or 'timeout'))
+        ways = await loop.run_in_executor(None, addresses, host)
+    except OSError as e:
+        return Bad('%s: %s' % (host, e.strerror or e))
+    for i, way in enumerate(ways, 1):
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(way, opt.port), 5 if i == len(ways) else 2)
+            break
+        except (OSError, asyncio.TimeoutError) as e:
+            why = e or 'timeout'
+    else:
+        return Bad('no Miracast receiver answers at %s port %d (%s)' % (host, opt.port, why))
+    if len(ways) > 1:
+        log('%s is at %s; using %s' % (host, ', '.join(ways), way))
     peer, mine = writer.get_extra_info('peername')[0], writer.get_extra_info('sockname')[0]
 
     def on_call(r, w):

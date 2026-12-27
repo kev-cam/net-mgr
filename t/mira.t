@@ -398,6 +398,55 @@ eq(hand('window', 'move 0.01 0.5; down 1; up 1'), [], '... not beside it')
 eq(hand('window', 'move 0.5 0.5; down 1; up 1', covered=True), [(400, 250)], '... nor on one that covers it')
 eq(hand('screen', 'move 0.5 0.5; down 1', shape=None), [], 'nothing when it is gone')
 
+clock = bytes([0x47, 1, 0, 0x30, 7, 0x10]) + (90000 << 15 | 0x7e05).to_bytes(6, 'big') + bytes(176)
+plain = bytes([0x47, 1, 0, 0x10]) + bytes([0xff] * 184)
+eq(m.hurry(plain + clock, 100), plain + clock[:6] + (99000 << 15 | 0x7e05).to_bytes(6, 'big') + clock[12:],
+   'the clock moved by 100 ms, and only that')
+eq(m.hurry(clock[:6] + ((1 << 33) - 1 << 15).to_bytes(6, 'big') + clock[12:], 1)[6:12], (89 << 15).to_bytes(6, 'big'), '... round its end')
+cmd = m.player_command('vlc', 'PC', quick=True)
+ok('--file-caching=100' in cmd and '--file-caching=200' not in cmd and cmd[-1] == '-', 'VLC with less delay', cmd)
+ok('--file-caching=200' in m.player_command('vlc', 'PC'), '... only when asked for')
+
+
+
+def packet(pid, body, key=False):
+    head = bytes([0x47, 0x40 | pid >> 8, pid & 255]) + (b'\x30\x07\x50' + bytes(6) if key else b'\x10')
+    return head + body + bytes(188 - len(head) - len(body))
+
+
+pat, pmt = packet(0, b'\0\0\xb0'), packet(32, b'\0\2\xb0')
+delta, key = packet(65, b'\0\0\1\xe0'), packet(65, b'\0\0\1\xe0', True)
+beep = packet(66, b'\0\0\1\xc0', True)
+fresh = m.Fresh()
+eq(fresh.push(pat + pmt + key + delta), None, 'nothing goes to a player that is not reading yet')
+fresh.open()
+eq(fresh.push(delta + beep + delta), None, '... nor the middle of a picture')
+eq(fresh.push(delta + key + beep), pat + pmt + key + beep, '... but a key frame, with the tables before it')
+fresh = m.Fresh()
+fresh.open(-1)
+eq(fresh.push(delta), delta, '... or anything, if none comes')
+
+taken = os.path.join(tmp, 'taken')
+feed = m.Feed(['sh', '-c', 'sleep 0.7; exec cat > ' + taken], fresh=True)
+for i in range(30):
+    feed.put(pat + pmt + key + packet(65, b'%03d' % i))
+    time.sleep(0.05)
+feed.close()
+with open(taken, 'rb') as f:
+    text = f.read()
+seen = [int(text[i + 4:i + 7]) for i in range(0, len(text), 188) if text[i + 1:i + 4] == b'\x40\x41\x10']
+ok(seen and 10 <= seen[0] < 20 and seen == list(range(seen[0], 30)) and feed.size == 0,
+   'a player that starts late gets the present, then everything', (seen, feed.size))
+
+routes = {'10.1.0.2': '10.1.0.2 dev wifi9 src 10.1.0.1', '10.2.0.2': '10.2.0.2 dev eth9 src 10.2.0.1',
+          '10.3.0.2': '10.3.0.2 via 10.2.0.9 dev eth9 src 10.2.0.1'}
+real = m.x11, m.socket.getaddrinfo, m.os.path.exists
+m.x11 = lambda *cmd: routes[cmd[-1]] + '\n    cache\n'
+m.socket.getaddrinfo = lambda *a: [(2, 1, 6, '', (i, 0)) for i in ('10.3.0.2', '10.1.0.2', '10.2.0.2', '10.1.0.2')]
+m.os.path.exists = lambda p: 'wifi' in p
+eq(m.addresses('tv'), ['10.2.0.2', '10.1.0.2', '10.3.0.2'], 'cable before WiFi, before another network')
+m.x11, m.socket.getaddrinfo, m.os.path.exists = real
+
 # ---- projecting ----------------------------------------------------------------
 mode = m.choose_mode('40 00 02 10 0001ffff 1fffffff 00000fff 00 0000 0000 00 none none, 01 04 00000001 0 0')
 eq(mode[:3] + mode[4:], (1920, 1080, 30, 'high'), 'picks 1080p at 30 frames a second')
