@@ -356,6 +356,68 @@ finally:
         code = 'hung'
 eq(code, 0, 'stops cleanly during a session')
 
+# ---- projecting ----------------------------------------------------------------
+mode = m.choose_mode('40 00 02 10 0001ffff 1fffffff 00000fff 00 0000 0000 00 none none, 01 04 00000001 0 0')
+eq(mode[:3] + mode[4:], (1920, 1080, 30, 'high'), 'picks 1080p at 30 frames a second')
+eq(mode[3].split()[2:6], ['02', '04', '00000080', '00000000'], '... and says so')
+eq(m.choose_mode('00 00 01 01 00000001 0 0 00 0000 0000 00 none none')[:3], (640, 480, 60), 'or the least there is')
+ok(bad(m.choose_mode, 'none'), 'a receiver without video refused')
+eq(m.parse_mice(m.mice_message(m.STOP_PROJECTION, 'Dummy1-Kabylake', bytes.fromhex(SID[6:]))),
+   m.parse_mice(STOP), 'messages as the specification writes them')
+eq(m.parse_window('_NET_WM_NAME(UTF8_STRING) = "a \\"b\\" \u00e9"\n_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_NORMAL'),
+   'a "b" \u00e9', "a window's title")
+eq(m.parse_window('_NET_WM_NAME(UTF8_STRING) = "Panel"\n_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DOCK'), None, 'no panels')
+eq(m.parse_window('_NET_WM_NAME:  not found.\nWM_NAME(STRING) = "xterm"'), 'xterm', 'an old-style title')
+SHAPE, TOOLS = (800, 600, 10, 20), ('ffmpeg', 'ffmpeg+nvenc', 'gst')
+ok(all('window' not in ' '.join(m.capture_command(t, ':1', 'window:0x5', SHAPE, mode, True)).replace('-window_id 0x5', '')
+       for t in TOOLS), 'a capture command for each tool')
+ok('-offset_x 10 -offset_y 20 -video_size 800x600 -i desktop' in
+   ' '.join(m.capture_command('ffmpeg', m.WINDOWS, 'window:0x5', SHAPE, mode, False)), "part of Windows' desktop")
+
+fake = os.path.join(tmp, 'fake')
+os.mkdir(fake)
+whole = os.path.join(tmp, 'whole.ts')
+with open(whole, 'wb') as f:
+    f.write(b''.join(b'G' + struct.pack('>I', i) + bytes(183) for i in range(3000)))
+for name, text in (('ffmpeg', 'case "$*" in *nvenc*) exit 1;; esac; cat %s; exec sleep 30' % whole),
+                   ('xwininfo', 'printf "  Width: 800\\n  Height: 600\\n  Map State: IsViewable\\n"'),
+                   ('pactl', 'exit 1')):
+    with open(os.path.join(fake, name), 'w') as f:
+        f.write('#!/bin/sh\n%s\n' % text)
+    os.chmod(os.path.join(fake, name), 0o755)
+got = os.path.join(tmp, 'got.ts')
+with open(play, 'w') as f:
+    f.write('#!/bin/sh\nexec cat > %s\n' % got)
+p = start()
+env = dict(os.environ, PATH=fake + ':' + os.environ['PATH'], DISPLAY=':9')
+
+
+def send(*args):
+    return subprocess.Popen([sys.executable, '-B', PROG, 'project', *args, '--port', str(port), '--name', 'tester'],
+                            stderr=subprocess.PIPE, text=True, env=env)
+
+
+q = send('127.0.0.1')
+ok(wait_log('playing tester'), 'net-mira projects to net-mira', open(errf).read())
+end = time.time() + 5
+while time.time() < end and (not os.path.exists(got) or os.path.getsize(got) < 3000 * 188 * 0.9):
+    time.sleep(0.1)
+q.send_signal(signal.SIGTERM)
+said = q.communicate(timeout=10)[1]
+eq(q.returncode, 0, 'stops when told to')
+ok('stopped here' in said and wait_log('tester: ended'), '... at both ends', said + open(errf).read())
+data_got, data_sent = open(got, 'rb').read(), open(whole, 'rb').read()
+ok(len(data_got) > 0.9 * len(data_sent) and data_got[:188] == data_sent[:188], 'the stream arrives', len(data_got))
+q = send('127.0.0.1')
+time.sleep(2)
+p.terminate()
+p.wait(8)
+said = q.communicate(timeout=10)[1]
+ok(q.returncode == 0 and 'the receiver' in said, 'ends when the receiver stops', said)
+q = send('127.0.0.1')
+said = q.communicate(timeout=10)[1]
+ok(q.returncode == 1 and 'no Miracast receiver answers' in said, 'says so when there is none', said)
+
 p = start('--allow', '10.9.9.0/24')
 snd = Sender(port)
 ok(wait_log('not allowed'), '--allow keeps others out', open(errf).read())

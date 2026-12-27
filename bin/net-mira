@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 # net-mira — a Miracast receiver: makes this screen a target for Windows' Win+K.
+# It can also send: "net-mira project" shows this desktop, or one window, there.
 #
 # It speaks "Miracast over Infrastructure" ([MS-MICE]): the sender finds us by
 # WiFi Direct probe, but the session itself runs over the ordinary network, so
@@ -14,6 +15,18 @@
 #                         less often while something is showing: listening takes
 #                         the radio off its channel for a moment.
 #
+#   net-mira sources      what can be projected from this X display: ID, tab, label.
+#   net-mira project HOST [ID]
+#                         show it on the receiver at HOST (net-mira, or any that
+#                         takes Miracast over Infrastructure), with this desktop's
+#                         sound, until stopped (SIGTERM, Ctrl-C) at either end.
+#                         Needs ffmpeg, or GStreamer with x264enc. HOST connects
+#                         back to us (TCP 7236), so no NAT in between. Under
+#                         Cygwin it is the Windows desktop, or a window of it, of
+#                         the session it runs in (Remote Desktop's too, while that
+#                         is connected), without sound; needs ffmpeg.exe, and
+#                         Windows' firewall to let TCP 7236 in.
+#
 # The conversation, once a sender picks us:
 #   sender -> us :7250   SOURCE_READY, naming its RTSP port
 #   us -> sender :7236   RTSP (Wi-Fi Display M1..M7); each side sends requests
@@ -26,10 +39,12 @@
 import argparse
 import asyncio
 import collections
+import ctypes
 import ipaddress
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -37,6 +52,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -870,6 +886,470 @@ class Receiver:
                 avahi.terminate()
 
 
+# ---- projecting: the sender's end ----------------------------------------------
+
+def x11(*cmd, display=None, timeout=2):
+    """Output of an X utility, or '' if it fails."""
+    env = dict(os.environ, LC_ALL='C.UTF-8')
+    if display:
+        env['DISPLAY'] = display
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    return r.stdout.decode('utf-8', 'replace') if r.returncode == 0 else ''
+
+
+def parse_window(props):
+    """xprop's output for a window -> its title, or None if it is not one to show."""
+    if re.search(r'^_NET_WM_WINDOW_TYPE.*_TYPE_(DESKTOP|DOCK)\b', props, re.M):
+        return None
+    for name in ('_NET_WM_NAME', 'WM_NAME', 'WM_CLASS'):
+        m = re.search(r'^%s\([^)]*\) = "((?:[^"\\]|\\.)*)"' % name, props, re.M)
+        if m and m.group(1).strip():
+            text = re.sub(r'\\(.)', r'\1', m.group(1))
+            return ''.join(c for c in text if c.isprintable())
+    return 'unnamed window'
+
+
+WINDOWS = 'Windows'                      # in place of an X display
+
+
+def win32():
+    """user32 and dwmapi, from Cygwin's Python; sizes in real pixels."""
+    user = ctypes.CDLL('user32.dll')
+    user.SetProcessDPIAware()
+    for f in (user.IsWindow, user.IsWindowVisible, user.IsIconic, user.GetWindowTextW):
+        f.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p, ctypes.c_int] * (f is user.GetWindowTextW)
+    dwm = ctypes.CDLL('dwmapi.dll')
+    dwm.DwmGetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+    return user, dwm
+
+
+def win_desktop(user):
+    """-> (width, height, x, y) of all screens together."""
+    x, y, w, h = (user.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+    return w, h, x, y
+
+
+def win_monitors(user):
+    found = []
+
+    def each(monitor, dc, r, _):
+        x, y, right, bottom = struct.unpack('4i', ctypes.string_at(r, 16))
+        found.append(('monitor:%d' % (len(found) + 1), (right - x, bottom - y, x, y)))
+        return 1
+    call = ctypes.CFUNCTYPE(ctypes.c_int, *[ctypes.c_void_p] * 4)(each)
+    user.EnumDisplayMonitors.argtypes = [ctypes.c_void_p] * 4
+    user.EnumDisplayMonitors(None, None, call, None)
+    return found
+
+
+def win_window(user, dwm, w):
+    """The part of the desktop that window w covers, as window_shape says it."""
+    if not user.IsWindow(w):
+        return None
+    r = ctypes.create_string_buffer(16)
+    if user.IsIconic(w) or not user.IsWindowVisible(w) or dwm.DwmGetWindowAttribute(w, 9, r, 16):
+        return ()
+    x, y, right, bottom = struct.unpack('4i', r.raw)
+    dw, dh, dx, dy = win_desktop(user)
+    x, y, right, bottom = max(x, dx), max(y, dy), min(right, dx + dw), min(bottom, dy + dh)
+    return (right - x, bottom - y, x, y) if right - x > 15 and bottom - y > 15 else ()
+
+
+def win_sources():
+    user, dwm = win32()
+    monitors = win_monitors(user)
+    out = [('screen', "This PC's %s (%dx%d)" % ('whole desktop' if len(monitors) > 1 else 'screen', *win_desktop(user)[:2]))]
+    if len(monitors) > 1:
+        out += [(i, 'Screen %s (%dx%d)' % (i[8:], *v[:2])) for i, v in monitors]
+
+    def each(w, _):
+        cloaked, text = ctypes.c_int(0), ctypes.create_string_buffer(1024)
+        dwm.DwmGetWindowAttribute(w, 14, ctypes.byref(cloaked), 4)
+        n = user.GetWindowTextW(w, text, 512)
+        title = ''.join(c for c in text.raw[:2 * n].decode('utf-16-le', 'replace') if c.isprintable()).strip()
+        if title and not cloaked.value and title != 'Program Manager' and win_window(user, dwm, w):
+            out.append(('window:%#x' % w, title))
+        return 1
+    call = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(each)
+    user.EnumWindows.argtypes = [ctypes.c_void_p] * 2
+    user.EnumWindows(call, None)
+    return out
+
+
+def win_shape(source):
+    user, dwm = win32()
+    kind, _, what = source.partition(':')
+    if kind == 'window':
+        return win_window(user, dwm, int(what, 16))
+    return dict(win_monitors(user)).get(source) if kind == 'monitor' else win_desktop(user)
+
+
+def sources(display=None):
+    """-> [(id, label)]: the desktop, its monitors if several, its windows."""
+    if display == WINDOWS:
+        return win_sources()
+    root = window_shape(None, display)
+    if not root:
+        return []
+    monitors = parse_xrandr(x11('xrandr', '--query', display=display))
+    out = [('screen', 'Whole %s (%dx%d)' % ('desktop' if len(monitors) > 1 else 'screen', *root[:2]))]
+    if len(monitors) > 1:
+        out += [('monitor:' + s.name, 'Screen %s (%dx%d)' % (s.name, s.w, s.h)) for s in monitors]
+    end = time.monotonic() + 3
+    for w in re.findall(r'0x[0-9a-f]+', x11('xprop', '-root', '_NET_CLIENT_LIST', display=display)):
+        if time.monotonic() > end:
+            break
+        props = x11('xprop', '-id', w, '_NET_WM_NAME', 'WM_NAME', 'WM_CLASS', '_NET_WM_WINDOW_TYPE', display=display)
+        title = parse_window(props) if props else None
+        if title:
+            out.append(('window:' + w, title))
+    return out
+
+
+def window_shape(w, display=None):
+    """-> (width, height, x, y) of a window (None: the root); () while it is
+    not on the screen (minimized); None when there is no such window."""
+    text = x11('xwininfo', *(['-id', w] if w else ['-root']), display=display)
+    v = dict(re.findall(r'^\s*(Width|Height|Map State): (\S+)', text, re.M))
+    if 'Height' not in v:
+        return None
+    return (int(v['Width']), int(v['Height']), 0, 0) if v.get('Map State') == 'IsViewable' else ()
+
+
+def choose_mode(formats):
+    """The receiver's wfd_video_formats -> (width, height, fps, our answer, profile)."""
+    f = formats.split(',')[0].split()
+    try:
+        profile, cea = int(f[2], 16), int(f[4], 16)
+    except (IndexError, ValueError):
+        raise Bad('the receiver takes no H.264 video')
+    for mode, level in (((1920, 1080, 30), 4), ((1280, 720, 30), 1), ((1920, 1080, 60), 16),
+                        ((1280, 720, 60), 2), ((640, 480, 60), 1)):
+        if cea >> CEA[mode] & 1:
+            break
+    high = profile & 2
+    return (*mode, '00 00 %02x %02x %08x 00000000 00000000 00 0000 0000 00 none none' % (
+        2 if high else 1, level, 1 << CEA[mode]), 'high' if high else 'baseline')
+
+
+def capture_command(tool, display, source, shape, mode, sound):
+    """A command writing the source as an MPEG transport stream to stdout: the
+    picture fitted into mode's size, a key frame every second."""
+    w, h, fps, _, profile = mode
+    sw, sh, sx, sy = shape
+    kbit = 8000 if h > 720 else 4000
+    window = source[7:] if source.startswith('window:') else None
+    video = ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency']
+    if tool.endswith('+nvenc'):
+        video = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'ull', '-rc', 'cbr', '-bf', '0', '-forced-idr', '1']
+    if tool.startswith('ffmpeg'):
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
+               '-f', 'gdigrab' if display == WINDOWS else 'x11grab', '-framerate', str(fps)]
+        if display == WINDOWS:               # (a window as it is on the desktop: by itself, many come out black)
+            cmd += ['-offset_x', str(sx), '-offset_y', str(sy), '-video_size', '%dx%d' % (sw, sh), '-i', 'desktop']
+        elif window:
+            cmd += ['-window_id', window, '-i', display]
+        else:
+            cmd += ['-video_size', '%dx%d' % (sw, sh), '-i', '%s+%d,%d' % (display, sx, sy)]
+        if sound:
+            cmd += ['-f', 'pulse', '-i', '@DEFAULT_MONITOR@',
+                    '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2']
+        return cmd + [
+            '-vf', 'scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:-1:-1,setsar=1,format=yuv420p' % (w, h, w, h),
+            *video, '-profile:v', profile,
+            '-g', str(fps), '-b:v', '%dk' % kbit, '-maxrate', '%dk' % kbit, '-bufsize', '%dk' % (kbit // 2),
+            '-max_interleave_delta', '200000', '-muxdelay', '0', '-muxpreload', '0', '-flush_packets', '1',
+            '-f', 'mpegts', '-']
+    grab = ['ximagesrc', 'use-damage=false', 'display-name=' + display] + (
+        ['xid=' + window] if window else
+        ['startx=%d' % sx, 'starty=%d' % sy, 'endx=%d' % (sx + sw - 1), 'endy=%d' % (sy + sh - 1)])
+    text = '''
+        ! video/x-raw,framerate=%d/1 ! queue max-size-buffers=4 leaky=downstream ! videoconvert
+        ! videoscale add-borders=true ! video/x-raw,format=I420,width=%d,height=%d,pixel-aspect-ratio=1/1
+        ! x264enc tune=zerolatency speed-preset=veryfast bitrate=%d key-int-max=%d
+        ! video/x-h264,profile=%s ! h264parse config-interval=-1 ! queue ! mux.
+        mpegtsmux name=mux alignment=7 ! fdsink fd=1 sync=false''' % (
+        fps, w, h, kbit, fps, profile if profile == 'high' else 'constrained-baseline')
+    if sound:
+        text += '''
+        pulsesrc device=@DEFAULT_MONITOR@ ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2
+        ! avenc_aac bitrate=160000 ! aacparse ! queue ! mux.'''
+    return ['gst-launch-1.0', '-q'] + grab + text.split()
+
+
+def capture_tool():
+    if shutil.which('ffmpeg'):
+        # NVIDIA's encoder, where there is one that works, spares the processor.
+        try:
+            ok = subprocess.run(['ffmpeg', '-v', 'quiet', '-nostdin', '-f', 'lavfi', '-i', 'color=s=640x360:d=0.1',
+                                 '-c:v', 'h264_nvenc', '-f', 'null', '-'], timeout=5).returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+        return 'ffmpeg+nvenc' if ok else 'ffmpeg'
+    if shutil.which('gst-launch-1.0') and shutil.which('gst-inspect-1.0'):
+        need = ('ximagesrc', 'x264enc', 'mpegtsmux', 'avenc_aac')
+        if all(subprocess.run(['gst-inspect-1.0', '--exists', e]).returncode == 0 for e in need):
+            return 'gst'
+    raise SystemExit('net-mira: projecting needs ffmpeg (or GStreamer with its x264enc, mpegtsmux and avenc_aac)')
+
+
+class Capture(threading.Thread):
+    """Runs the capture command and sends what it writes as RTP. A window that
+    changes size gets a new command; the RTP numbering carries on."""
+
+    def __init__(self, tool, display, source, mode, sound, to, on_end):
+        super().__init__(daemon=True)
+        self.tool, self.display, self.source, self.mode, self.sound = tool, display, source, mode, sound
+        self.on_end, self.stop = on_end, threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('', 0))
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        self.port, self.to = self.sock.getsockname()[1], to
+        self.seq, self.ssrc, self.packets = 0, os.urandom(4), 0
+
+    def shape(self):
+        if self.display == WINDOWS:
+            return win_shape(self.source)
+        kind, _, what = self.source.partition(':')
+        if kind == 'window':
+            return window_shape(what, self.display)
+        if kind == 'monitor':
+            found = [s for s in parse_xrandr(x11('xrandr', '--query', display=self.display)) if s.name == what]
+            return (found[0].w, found[0].h, found[0].x, found[0].y) if found else None
+        return window_shape(None, self.display)
+
+    def send(self, data):
+        stamp = int(time.monotonic() * 90000) & 0xffffffff
+        for i in range(0, len(data), 7 * TS):
+            head = struct.pack('>BBHI', 0x80, 33, self.seq, stamp) + self.ssrc
+            self.seq = (self.seq + 1) & 0xffff
+            self.packets += 1
+            try:
+                self.sock.sendto(head + data[i:i + 7 * TS], self.to)
+            except OSError:
+                pass                         # a full queue, or a WiFi hiccup
+
+    def run(self):
+        why, fails = None, 0
+        try:
+            while not self.stop.is_set() and not why:
+                shape = self.shape()
+                if shape is None:
+                    why = 'what was projected is gone'
+                elif not shape:
+                    self.stop.wait(0.5)      # minimized: the last picture stays
+                else:
+                    sent, error = self.once(shape)
+                    fails = 0 if sent else fails + 1
+                    if fails == 3:
+                        if 'Failed to capture image (error 5)' in error:
+                            error = 'this session has no desktop; run it logged in at the PC, or by a ' \
+                                    'Remote Desktop that is connected'
+                        why = Bad('%s cannot capture it: %s' % (self.tool, error or 'no output'))
+                    elif fails:
+                        self.stop.wait(0.5)
+        except Exception as e:
+            why = Bad('%s: %s' % (type(e).__name__, e))
+        self.sock.close()
+        self.on_end(why or 'stopped')
+
+    def once(self, shape):
+        """One run of the command. -> (did it send anything, its last words)."""
+        cmd = capture_command(self.tool, self.display, self.source, shape, self.mode, self.sound)
+        trace('$$', shlex.join(cmd))
+        sent, rest, look = False, b'', time.monotonic() + 1
+        with tempfile.TemporaryFile() as err:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, bufsize=0)
+            try:
+                while not self.stop.is_set():
+                    if select.select([p.stdout], [], [], 0.2)[0]:
+                        data = os.read(p.stdout.fileno(), 1 << 16)
+                        if not data:
+                            break
+                        rest += data
+                        whole = len(rest) // TS * TS
+                        self.send(rest[:whole])
+                        sent, rest = sent or whole > 0, rest[whole:]
+                    if time.monotonic() > look:
+                        if self.shape() != shape:
+                            break
+                        look = time.monotonic() + 1
+            finally:
+                p.terminate()
+                p.stdout.close()             # it may be waiting for us to read
+                try:
+                    p.wait(2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            err.seek(0)
+            return sent, ' '.join(err.read().decode('utf-8', 'replace').split())[-400:]
+
+
+class SourceRtsp(Rtsp):
+    """The sender's end of one WFD session: M1..M7, then until either side ends it."""
+
+    ROOT = 'rtsp://localhost/wfd1.0'
+
+    def __init__(self, reader, writer, address, want_sound, start_capture):
+        super().__init__(reader, writer, '', 0)
+        self.address, self.want_sound, self.start_capture = address, want_sound, start_capture
+        self.sink, self.mode, self.sound, self.rtp, self.capture = {}, None, False, 0, None
+
+    async def run(self):
+        self.request('OPTIONS', '*', [('Require', 'org.wfa.wfd1.0')])
+        alive = time.monotonic()
+        waiting = asyncio.create_task(read_rtsp(self.r))
+        try:
+            while True:
+                await asyncio.wait({waiting}, timeout=20)
+                if not waiting.done():
+                    if time.monotonic() - alive > 70 or not self.playing:
+                        return Bad('the receiver no longer answers')
+                    self.request('GET_PARAMETER', self.ROOT)
+                    continue
+                m, alive = waiting.result(), time.monotonic()
+                if m is None:
+                    return 'the receiver closed the connection' if self.playing else \
+                        Bad('the receiver closed the connection before it started')
+                waiting = asyncio.create_task(read_rtsp(self.r))
+                trace('<<', '\r\n'.join([m[0], str(m[1]), m[2]]))
+                end = self.on_reply(*m) if m[0].startswith('RTSP/') else self.on_request(*m)
+                await self.w.drain()
+                if end:
+                    return end
+        finally:
+            waiting.cancel()
+
+    def on_reply(self, start, headers, body=''):
+        cseq = headers.get('cseq', '')
+        method = self.pending.pop(int(cseq) if cseq.isdigit() else -1, None)
+        if (start.split(' ') + [''])[1] != '200':
+            return None if self.playing else Bad('%s refused: %s' % (method, start))
+        if method == 'GET_PARAMETER' and not self.mode:
+            self.sink = parse_params(body)
+            self.mode = choose_mode(self.sink.get('wfd_video_formats', ''))
+            m = re.search(r'unicast\s+(\d+)', self.sink.get('wfd_client_rtp_ports', ''))
+            self.rtp = int(m.group(1)) if m else 0
+            self.sound = self.want_sound and 'AAC' in self.sink.get('wfd_audio_codecs', '')
+            self.request('SET_PARAMETER', self.ROOT, body=''.join('%s: %s\r\n' % i for i in (
+                ('wfd_video_formats', self.mode[3]),
+                ('wfd_audio_codecs', 'AAC 00000001 00' if self.sound else 'none'),
+                ('wfd_presentation_URL', 'rtsp://%s/wfd1.0/streamid=0 none' % self.address),
+                ('wfd_client_rtp_ports', self.sink.get('wfd_client_rtp_ports', '')))))
+            self.request('SET_PARAMETER', self.ROOT, body='wfd_trigger_method: SETUP\r\n')
+
+    def on_request(self, start, headers, body):
+        method, ok, seq = start.split(' ')[0], 'RTSP/1.0 200 OK', ('CSeq', headers.get('cseq', '0'))
+        if method == 'OPTIONS':
+            self.send(ok, [seq, ('Public', 'org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER')])
+            self.request('GET_PARAMETER', self.ROOT, body='wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\n')
+        elif method == 'SETUP' and self.mode:
+            m = re.search(r'client_port=(\d+)', headers.get('transport', ''))
+            port = int(m.group(1)) if m else self.rtp
+            if not 0 < port < 65536:
+                return Bad('the receiver named no port for the stream')
+            self.capture = self.start_capture(port, self.mode, self.sound)
+            self.session = '%08x' % struct.unpack('>I', os.urandom(4))
+            self.send(ok, [seq, ('Session', self.session + ';timeout=60'),
+                           ('Transport', 'RTP/AVP/UDP;unicast;client_port=%d;server_port=%d' % (port, self.capture.port))])
+        elif method == 'PLAY' and self.capture:
+            self.send(ok, [seq, ('Session', self.session)])
+            if not self.playing:
+                self.playing = True
+                self.capture.start()
+                log('projecting at %dx%d, %d frames a second%s' % (*self.mode[:3], '' if self.sound else ', no sound'))
+        elif method in ('GET_PARAMETER', 'SET_PARAMETER', 'PAUSE'):
+            self.send(ok, [seq])             # (a key frame asked for comes within a second anyway)
+        elif method == 'TEARDOWN':
+            self.send(ok, [seq])
+            return 'the receiver stopped'
+        else:
+            self.send('RTSP/1.0 501 Not Implemented', [seq])
+
+
+def mice_message(command, name, source_id, port=None):
+    def tlv(t, v):
+        return struct.pack('>BH', t, len(v)) + v
+    body = tlv(TLV_NAME, name.encode('utf-16-le')) + (tlv(TLV_RTSP_PORT, struct.pack('>H', port)) if port else b'') \
+        + tlv(TLV_SOURCE_ID, source_id)
+    return struct.pack('>HBB', len(body) + 4, 1, command) + body
+
+
+async def project(opt, host, source):
+    """-> why it ended: text, or a Bad if it failed."""
+    loop = asyncio.get_running_loop()
+    tool = await loop.run_in_executor(None, capture_tool)
+    display = opt.display or os.environ.get('DISPLAY', '')
+    if display != WINDOWS and window_shape(None, display) is None:
+        return Bad('cannot open X display "%s"' % display)
+    sound = not opt.no_sound and display != WINDOWS and bool(await loop.run_in_executor(None, x11, 'pactl', 'info'))
+    over, called = loop.create_future(), loop.create_future()
+
+    def end(why):
+        if not over.done():
+            over.set_result(why)
+    for s in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(s, end, 'stopped here')
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, opt.port), 5)
+    except (OSError, asyncio.TimeoutError) as e:
+        return Bad('no Miracast receiver answers at %s port %d (%s)' % (host, opt.port, e or 'timeout'))
+    peer, mine = writer.get_extra_info('peername')[0], writer.get_extra_info('sockname')[0]
+
+    def on_call(r, w):
+        if called.done() or w.get_extra_info('peername')[0] != peer:
+            w.close()
+        else:
+            called.set_result((r, w))
+    try:
+        server = await asyncio.start_server(on_call, mine, RTSP_PORT)
+    except OSError:                          # taken: by another projection, say
+        server = await asyncio.start_server(on_call, mine, 0)
+    port, sid = server.sockets[0].getsockname()[1], os.urandom(16)
+    capture = rtsp = talk = None
+
+    def start_capture(rtp_port, mode, with_sound):
+        nonlocal capture
+        capture = Capture(tool, display, source, mode, with_sound, (peer, rtp_port),
+                          lambda why: loop.call_soon_threadsafe(end, why))
+        return capture
+    hung_up = asyncio.create_task(reader.read())
+    try:
+        writer.write(mice_message(SOURCE_READY, opt.name, sid, port))
+        await asyncio.wait({called, hung_up, over}, timeout=12, return_when=asyncio.FIRST_COMPLETED)
+        if over.done():
+            return over.result()
+        if not called.done():
+            return Bad('the receiver refused' if hung_up.done() else
+                       'the receiver did not connect back to %s port %d (a firewall here, or NAT in between?)' % (mine, port))
+        rtsp = SourceRtsp(*called.result(), mine, sound, start_capture)
+        talk = asyncio.create_task(rtsp.run())
+        await asyncio.wait({talk, over}, return_when=asyncio.FIRST_COMPLETED)
+        if talk.done():
+            return talk.result()
+        rtsp.request('SET_PARAMETER', rtsp.ROOT, body='wfd_trigger_method: TEARDOWN\r\n')
+        await asyncio.wait({talk}, timeout=2)
+        writer.write(mice_message(STOP_PROJECTION, opt.name, sid))
+        return over.result()
+    except (Bad, OSError, asyncio.IncompleteReadError) as e:
+        return e if isinstance(e, Bad) else Bad('the connection broke: %s' % (e or type(e).__name__))
+    finally:
+        if talk and not talk.done():
+            talk.cancel()
+        if capture:
+            capture.stop.set()
+            if capture.is_alive():
+                await loop.run_in_executor(None, capture.join, 5)
+        hung_up.cancel()
+        for w in [writer] + ([rtsp.w] if rtsp else []):
+            w.close()
+        server.close()
+
+
 # ---- the advertiser ------------------------------------------------------------
 
 def receiver_state(tcp_table, port=MICE_PORT):
@@ -1007,8 +1487,11 @@ class Advertiser:
 
 
 def main():
-    ap = argparse.ArgumentParser(prog='net-mira', description='Miracast receiver (over the network; see the file header).')
-    ap.add_argument('mode', nargs='?', choices=('receive', 'advertise'), default='receive')
+    ap = argparse.ArgumentParser(prog='net-mira', description='Miracast receiver and sender (over the network; see the file header).')
+    ap.add_argument('mode', nargs='?', choices=('receive', 'advertise', 'sources', 'project'), default='receive')
+    ap.add_argument('to', nargs='?', metavar='HOST', help='project: the receiver')
+    ap.add_argument('source', nargs='?', metavar='ID', default='screen',
+                    help='project: what, as "sources" lists it (default: screen)')
     ap.add_argument('--name', help='name shown to senders (default: the host name)')
     ap.add_argument('--allow', action='append', default=[], metavar='CIDR',
                     help='only accept senders from here (repeatable; default: any private address)')
@@ -1029,10 +1512,29 @@ def main():
     g.add_argument('--device', help='WiFi interface (default: the first that can)')
     g.add_argument('--listen', type=int, default=150, metavar='MS', help='listen this long ... (default 150)')
     g.add_argument('--every', type=int, default=500, metavar='MS', help='... this often (default 500)')
+    g = ap.add_argument_group('sources, project')
+    g.add_argument('--display', help='the X display to project from (default: $DISPLAY)')
+    g.add_argument('--no-sound', action='store_true', help="leave out this desktop's sound")
     opt = ap.parse_args()
+    if (opt.mode == 'project') != bool(opt.to):
+        ap.error('project needs HOST' if not opt.to else 'HOST is for project')
+    if not re.fullmatch(r'screen|monitor:.+|window:0x[0-9a-f]+', opt.source):
+        ap.error('no such thing to project: %s (see "net-mira sources")' % opt.source)
+    if sys.platform == 'cygwin':
+        opt.display = opt.display or WINDOWS
     opt.name = opt.name or (opt.host or socket.gethostname()).split('.')[0]
     global VERBOSE
     VERBOSE = opt.verbose
+    if opt.mode == 'sources':
+        for i in sources(opt.display):
+            print('\t'.join(i))
+        return
+    if opt.mode == 'project':
+        why = asyncio.run(project(opt, opt.to, opt.source))
+        if isinstance(why, Bad):
+            raise SystemExit('net-mira: %s' % why)
+        log('ended -', why)
+        return
     if opt.mode == 'advertise':
         from gi.repository import GLib
         try:
