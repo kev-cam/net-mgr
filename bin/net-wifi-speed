@@ -1,0 +1,813 @@
+#!/usr/bin/perl
+# net-wifi-speed — join each available WiFi link in turn, move real data to an
+# iperf server over it, and rank the links by what they actually carried.
+#
+# Signal strength and the negotiated rate are poor guides to throughput, so
+# neither is used for ranking: only the rate iperf reports is.
+#
+# Links are tested one at a time on purpose. There is one radio, and an iperf3
+# server takes one test at a time; overlapping tests would share the air and
+# measure nothing.
+#
+# Two things make a result trustworthy, and both are checked:
+#   * the link really is the one named: SSID (and BSSID) are re-read after the
+#     test, so an auto-connect to something else is not credited to the target;
+#   * the bytes really crossed the WiFi: the interface's own counters must have
+#     moved by at least what iperf reports. A host that also has a wire to the
+#     server can otherwise "measure" its ethernet.
+#
+# Backends:
+#   nmcli  Linux with NetworkManager. Every AP (BSSID) is a separate link.
+#          --prioritize can then make NetworkManager prefer the fast ones.
+#   netsh  Windows, from Cygwin or WSL. netsh cannot pin a BSSID, so there is
+#          one test per SSID, and the AP Windows chose is reported. Windows
+#          only reveals SSIDs to an elevated prompt or with Location services
+#          on; without either we refuse to switch rather than guess.
+#          Cygwin uses its own or a native iperf3 if on PATH, else WSL's.
+#
+# Engines:
+#   iperf3 preferred.
+#   iperf  classic iperf 2, for hosts without iperf3. Downloads need its -R,
+#          which arrived in 2.1; Cygwin's 2.0.5 can only measure the upload
+#          (its -r mode quits before the return test), and links are then ranked
+#          on that. 2.0.5 is not bound to an address either: its -B also claims
+#          local port 5001 and the next run fails.
+#
+# The original connection is restored at the end, on error, and on ^C.
+
+use strict;
+use warnings;
+no warnings 'qw';     # nmcli field lists contain commas
+use Getopt::Long qw(:config no_ignore_case bundling);
+use JSON::PP ();
+use Socket qw(getaddrinfo AF_INET SOCK_STREAM unpack_sockaddr_in inet_ntoa inet_aton);
+use IO::Socket::INET;
+use Time::HiRes qw(time sleep);
+
+our %opt = (server => 'nas3', engine => 'auto', time => 4, parallel => 1, by => 'total', rounds => 2,
+            wait => 25);
+
+sub usage {
+    return <<'EOT';
+net-wifi-speed — find which available WiFi link moves data fastest.
+
+Usage:
+  net-wifi-speed [options] [SSID-PATTERN ...]     (default pattern: scorpius*)
+
+  -l, --list         show the links that would be tested; switch nothing
+  -s, --server HOST  iperf server (default nas3)
+  -e, --engine E     iperf3, iperf (classic), or auto: iperf3 if there is a
+                     client for it, else iperf (default auto)
+  -p, --port N       server port (default 5201 for iperf3, 5001 for iperf)
+  -t, --time N       seconds per direction (default 4; iperf3 adds 1s warm-up)
+  -r, --rounds N     passes over all the links, best result kept (default 2);
+                     WiFi dips for seconds at a time, so one pass can mislead
+  -P, --parallel N   parallel TCP streams (default 1)
+      --by WHAT      rank by total (down+up, default), down or up
+  -d, --device DEV   WiFi interface (default: the connected one, else the first)
+      --prioritize   Linux only: afterwards, set each measured profile's
+                     NetworkManager autoconnect priority, fastest highest
+      --wait N       seconds to allow for joining a link (default 25)
+      --force        go ahead even if this ssh session runs over that WiFi
+      --json         machine-readable output
+  -h, --help         this text
+
+Only networks with a saved profile can be joined. The WiFi drops briefly at
+each switch; the original connection is restored at the end. Quote patterns.
+
+Exit status: 0 = at least one link measured, 1 = none, 2 = could not start.
+EOT
+}
+
+# ---- pure helpers ------------------------------------------------------------
+
+sub glob_match {
+    my ($s, @globs) = @_;
+    for my $g (@globs) {
+        my $re = join '', map { $_ eq '*' ? '.*' : $_ eq '?' ? '.' : quotemeta } split //, $g;
+        return 1 if $s =~ /\A$re\z/s;
+    }
+    return 0;
+}
+
+# nmcli -t escapes ':' and '\' with a backslash.
+sub nm_split {
+    my ($line) = @_;
+    my @f = ('');
+    while ($line =~ /\G(?:\\(.)|(:)|([^\\:]+)|(\\\z))/gs) {
+        if    (defined $2) { push @f, '' }
+        else  { $f[-1] .= defined $1 ? $1 : defined $3 ? $3 : $4 }
+    }
+    return @f;
+}
+
+sub parse_nm_scan {
+    my @aps;
+    for my $l (@_) {
+        (my $x = $l) =~ s/\r?\n\z//;
+        my ($use, $bssid, $ssid, $sig, $freq) = nm_split($x);
+        next unless defined $freq && length $ssid;
+        push @aps, { active => ($use eq '*' ? 1 : 0), bssid => lc $bssid, ssid => $ssid,
+                     signal => $sig, freq => ($freq =~ /(\d+)/ ? $1 : 0) };
+    }
+    return @aps;
+}
+
+# `netsh wlan show interfaces` -> list of hashes, one per interface.
+sub parse_netsh_interfaces {
+    my @if;
+    for my $l (split /\r?\n/, $_[0]) {
+        next unless $l =~ /^\s+(\S[^:]*?)\s*:\s?(.*?)\s*$/;
+        my ($k, $v) = (lc $1, $2);
+        $k = 'bssid' if $k eq 'ap bssid';
+        push @if, {} if $k eq 'name';
+        $if[-1]{$k} = $v if @if && !exists $if[-1]{$k};
+    }
+    return @if;
+}
+
+# `netsh wlan show networks mode=bssid` -> one entry per BSSID.
+sub parse_netsh_networks {
+    my (@aps, $ssid);
+    for my $l (split /\r?\n/, $_[0]) {
+        if    ($l =~ /^SSID\s+\d+\s*:\s?(.*?)\s*$/)                { $ssid = $1 }
+        elsif ($l =~ /^\s+BSSID\s+\d+\s*:\s*([0-9a-f:]{17})/i)     { push @aps, { ssid => $ssid, bssid => lc $1, active => 0 } }
+        elsif (@aps && $l =~ /^\s+Signal\s*:\s*(\d+)%/)            { $aps[-1]{signal}  = $1 }
+        elsif (@aps && $l =~ /^\s+Channel\s*:\s*(\d+)/)            { $aps[-1]{channel} = $1 }
+    }
+    return grep { defined $_->{ssid} && length $_->{ssid} } @aps;
+}
+
+sub parse_iperf {
+    my ($text) = @_;
+    my $j = eval { JSON::PP::decode_json($text) };
+    return { error => 'no usable output from iperf3' } unless ref $j eq 'HASH';
+    return { error => $j->{error} } if $j->{error};
+    my $r = $j->{end}{sum_received};
+    return { error => 'iperf3 reported no received data' } unless $r && $r->{bytes};
+    return { mbps => $r->{bits_per_second} / 1e6, bytes => $r->{bytes} };
+}
+
+# Classic iperf -y C: time,addr,port,addr,port,id,interval,bytes,bits/s, one row
+# per stream. The SUM row (id -1) is skipped and the streams added up here, so
+# it does not matter whether a version prints one.
+sub parse_iperf2 {
+    my ($text) = @_;
+    my ($bytes, $bps) = (0, 0);
+    for my $l (split /\r?\n/, $text) {
+        my @f = split /,/, $l;
+        next unless @f >= 9 && !grep { !/^\d+$/ } @f[5, 7, 8];
+        $bytes += $f[7];
+        $bps   += $f[8];
+    }
+    return { mbps => $bps / 1e6, bytes => $bytes } if $bytes;
+    my ($e) = grep { /fail|error|unable|refused/i } split /\r?\n/, $text;
+    return { error => $e // 'no usable output from iperf' };
+}
+
+sub same_net {
+    my ($x, $y, $len) = @_;
+    my $m = $len ? (0xffffffff << (32 - $len)) & 0xffffffff : 0;
+    my ($nx, $ny) = map { unpack 'N', inet_aton($_) } $x, $y;
+    return ($nx & $m) == ($ny & $m);
+}
+
+# A server with several legs must be reached on the leg the WiFi is on;
+# otherwise the routing table may prefer a wire.
+sub pick_addr {
+    my ($ip, $len, @addrs) = @_;
+    for (@addrs) { return $_ if same_net($ip, $_, $len) }
+    return $addrs[0];
+}
+
+sub score {
+    my ($r, $by) = @_;
+    return $by eq 'total' ? $r->{down} + $r->{up} : $r->{$by};
+}
+
+# Best of several passes; a link that ever worked is not a failure.
+sub merge_rounds {
+    my ($by, @r) = @_;
+    my @ok = grep { !$_->{error} } @r;
+    return $r[-1] unless @ok;
+    my $v = sub { $by eq 'total' && !defined $_[0]{down} ? $_[0]{up} : score($_[0], $by) };
+    @ok = sort { $v->($b) <=> $v->($a) } @ok;
+    return { %{ $ok[0] }, rounds => [ map { { down => $_->{down}, up => $_->{up}, error => $_->{error} } } @r ],
+             unsteady => (@ok < @r || $v->($ok[0]) > 2 * $v->($ok[-1])) ? 1 : 0 };
+}
+
+# Only links measured in both directions are ranked.
+sub rank {
+    my ($by, @r) = @_;
+    return sort { score($b, $by) <=> score($a, $by) } grep { !$_->{error} } @r;
+}
+
+# New autoconnect priorities, fastest first. Counting up from the group's lowest
+# current value keeps repeat runs from creeping upwards.
+sub plan_priorities {
+    my ($old, @fastest_first) = @_;
+    my ($base) = sort { $a <=> $b } map { $old->{$_} } @fastest_first;
+    my $n = @fastest_first;
+    $base = 999 - $n + 1 if $base > 999 - $n + 1;    # NetworkManager's ceiling
+    return map { $fastest_first[$_] => $base + $n - 1 - $_ } 0 .. $n - 1;
+}
+
+# ---- running things ----------------------------------------------------------
+
+# List-form exec: SSIDs are other people's text and must never meet a shell.
+sub run {
+    my (@cmd) = @_;
+    my $pid = open(my $fh, '-|') // return ('', 255);
+    if (!$pid) {
+        open STDERR, '>&', \*STDOUT;
+        open STDIN, '<', '/dev/null';
+        no warnings 'exec';
+        exec { $cmd[0] } @cmd or do { print "cannot run $cmd[0]: $!\n"; require POSIX; POSIX::_exit(127) };
+    }
+    local $/;
+    my $out = <$fh>;
+    close $fh;
+    return ($out // '', $? >> 8);
+}
+
+# access(2), not mode bits: Cygwin's mode bits deny us Windows' own programs.
+sub have {
+    my ($c) = @_;
+    use filetest 'access';
+    for (split /:/, $ENV{PATH} // '') { return "$_/$c" if -f "$_/$c" && -x "$_/$c" }
+    return;
+}
+
+sub first_line { my ($s) = @_; $s =~ s/\A\s+//; $s =~ s/\s*\n.*\z//s; $s =~ s/\s+\z//; return $s }
+
+# ---- backend: NetworkManager -------------------------------------------------
+
+package Backend::Nmcli;
+
+sub new { my ($c, %a) = @_; return bless {%a}, $c }
+
+sub init {
+    my ($s) = @_;
+    my ($out, $rc) = main::run(qw(nmcli -t -f DEVICE,TYPE,STATE device status));
+    die 'nmcli: ' . main::first_line($out) . "\n" if $rc;
+    my @w = grep { $_->[1] eq 'wifi' } map { [ main::nm_split($_) ] } split /\n/, $out;
+    if (defined $s->{dev}) {
+        die "$s->{dev} is not a WiFi interface NetworkManager knows\n"
+            unless grep { $_->[0] eq $s->{dev} } @w;
+    } else {
+        my ($pick) = ((grep { $_->[2] =~ /^connected/ } @w), @w);
+        die "no WiFi interface on this host\n" unless $pick;
+        $s->{dev} = $pick->[0];
+    }
+    # SSID -> profile. The profile NAME is free-form, so ask for the SSID. One
+    # SSID often has several profiles, some with stale passwords: the one in use
+    # wins, then the one that last worked.
+    ($out) = main::run(qw(nmcli -t -f UUID,TYPE,DEVICE,TIMESTAMP connection show));
+    my @p = grep { ($_->[1] // '') eq '802-11-wireless' } map { [ main::nm_split($_) ] } split /\n/, $out;
+    for (sort { ($b->[3] || 0) <=> ($a->[3] || 0) } @p) {
+        my ($uuid, undef, $on) = @$_;
+        my ($v) = main::run(qw(nmcli -g), '802-11-wireless.ssid,connection.interface-name',
+                            qw(connection show uuid), $uuid);
+        my ($ssid, $bound) = split /\n/, $v;
+        next unless defined $ssid && length $ssid;
+        ($ssid) = main::nm_split($ssid);
+        if (length($bound // '') && $bound ne $s->{dev}) {
+            $s->{bound}{$ssid} = $bound;
+            next;
+        }
+        $s->{orig} = $uuid if ($on // '') eq $s->{dev};
+        $s->{profile}{$ssid} = $uuid if !$s->{profile}{$ssid} || ($on // '') eq $s->{dev};
+    }
+    return;
+}
+
+sub scan {
+    my ($s) = @_;
+    my ($out, $rc) = main::run(qw(nmcli -w 20 -t -f IN-USE,BSSID,SSID,SIGNAL,FREQ device wifi list ifname),
+                               $s->{dev}, qw(--rescan yes));
+    # A rescan soon after the last is refused; the cached list is then fresh.
+    # A refused rescan can still exit 0 with the old list, so check rights too.
+    if ($rc || !$s->may('wifi.scan')) {
+        print STDERR "net-wifi-speed: could not rescan (try sudo); using the last scan, so links may be missing\n";
+        ($out, $rc) = main::run(qw(nmcli -t -f IN-USE,BSSID,SSID,SIGNAL,FREQ device wifi list ifname),
+                                $s->{dev}, qw(--rescan no));
+    }
+    die 'WiFi scan: ' . main::first_line($out) . "\n" if $rc;
+    my @aps = main::parse_nm_scan(split /\n/, $out);
+    $_->{profile} = $s->{profile}{ $_->{ssid} } for @aps;
+    ($s->{orig_bssid}) = map { $_->{bssid} } grep { $_->{active} } @aps;
+    return @aps;
+}
+
+sub current {
+    my ($s) = @_;
+    my ($out) = main::run(qw(nmcli -t -f IN-USE,BSSID,SSID,SIGNAL,FREQ device wifi list ifname),
+                          $s->{dev}, qw(--rescan no));
+    my ($ap) = grep { $_->{active} } main::parse_nm_scan(split /\n/, $out);
+    return $ap;
+}
+
+# `connection up ... ap BSSID` only picks the first AP; the supplicant then roams
+# to a stronger one. Only a BSSID in the profile pins it, so each link gets an
+# in-memory copy of its profile. The user's own profiles are never edited.
+sub join_link {
+    my ($s, $t) = @_;
+    my $old = $s->{tmp};
+    my $name = $s->{tmp} = "net-wifi-speed-$$-" . ++$s->{n};
+    my ($out, $rc);
+    for my $c ([qw(clone --temporary uuid), $t->{profile}, $name],
+               [qw(modify --temporary id), $name, '802-11-wireless.bssid', uc $t->{bssid},
+                qw(connection.autoconnect no connection.interface-name), $s->{dev}],
+               [qw(up id), $name, 'ifname', $s->{dev}]) {
+        ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, 'connection', @$c);
+        last if $rc;
+    }
+    main::run(qw(nmcli connection delete id), $old) if $old;
+    return $rc ? (main::first_line($out) || "nmcli exit $rc") : undef;
+}
+
+sub ipv4 {
+    my ($s) = @_;
+    my ($out) = main::run(qw(ip -o -4 addr show dev), $s->{dev});
+    return $out =~ m{\binet (\d+\.\d+\.\d+\.\d+)/(\d+)} ? ($1, $2) : ();
+}
+
+sub counters {
+    my ($s) = @_;
+    my @v;
+    for my $c (qw(rx_bytes tx_bytes)) {
+        open my $fh, '<', "/sys/class/net/$s->{dev}/statistics/$c" or return;
+        chomp(my $n = <$fh>);
+        push @v, $n;
+    }
+    return @v;
+}
+
+sub iperf_cmd { return main::have('iperf3') ? ('iperf3') : () }
+
+# HOST%DEV pins classic iperf to the interface.
+sub iperf2_target { my ($s, $addr) = @_; return "$addr%$s->{dev}" }
+
+# Asking first beats failing on every link in turn.
+sub may {
+    my ($s, $what) = @_;
+    my ($out) = main::run(qw(nmcli -t -f PERMISSION,VALUE general permissions));
+    return $out !~ /^org\.freedesktop\.NetworkManager\.\Q$what\E:(?!yes)/m;
+}
+
+sub check_rights {
+    my ($s) = @_;
+    die "NetworkManager will not let this user change links; run it with sudo\n"
+        unless $s->may('network-control');
+    die "NetworkManager will not let this user change priorities; run it with sudo\n"
+        if $main::opt{prioritize} && !$s->may('settings.modify.system');
+    return;
+}
+
+# A priority belongs to a profile, i.e. an SSID, not to one AP or channel; an
+# SSID is therefore placed by its best AP.
+sub prioritize {
+    my ($s, @ranked) = @_;
+    my (%seen, %old, %ssid);
+    my @order = grep { !$seen{$_}++ } map { $ssid{ $_->{profile} } = $_->{ssid}; $_->{profile} } @ranked;
+    for my $u (@order) {
+        my ($v, $rc) = main::run(qw(nmcli -g connection.autoconnect-priority connection show uuid), $u);
+        die "cannot read priority of $ssid{$u}\n" if $rc || $v !~ /^(-?\d+)\s*$/;
+        $old{$u} = $1;
+    }
+    my %new = main::plan_priorities(\%old, @order);
+    my @done;
+    for my $u (@order) {
+        my $err;
+        if ($new{$u} != $old{$u}) {
+            my ($out, $rc) = main::run(qw(nmcli connection modify uuid), $u,
+                                       'connection.autoconnect-priority', $new{$u});
+            $err = main::first_line($out) || "nmcli exit $rc" if $rc;
+        }
+        push @done, { ssid => $ssid{$u}, old => $old{$u}, new => $new{$u}, defined $err ? (error => $err) : () };
+    }
+    return @done;
+}
+
+sub iperf_args {
+    my ($s, $ip) = @_;
+    $s->{binddev} //= (main::run(qw(iperf3 --help)))[0] =~ /--bind-dev/ ? 1 : 0;
+    return ('-B', $ip, $s->{binddev} ? ('--bind-dev', $s->{dev}) : ());
+}
+
+sub restore {
+    my ($s) = @_;
+    my ($out, $rc);
+    if ($s->{orig}) {
+        ($out, $rc) = main::run('nmcli', '-w', $main::opt{wait}, qw(connection up uuid), $s->{orig},
+                                'ifname', $s->{dev});
+    } else {
+        ($out, $rc) = main::run(qw(nmcli device disconnect), $s->{dev});
+    }
+    main::run(qw(nmcli connection delete id), $s->{tmp}) if $s->{tmp};
+    return $rc ? main::first_line($out) : undef;
+}
+
+# ---- backend: Windows netsh --------------------------------------------------
+
+package Backend::Netsh;
+
+sub new { my ($c, %a) = @_; return bless {%a}, $c }
+
+sub _iface {
+    my ($s) = @_;
+    my ($out) = main::run(qw(netsh.exe wlan show interfaces));
+    die "Windows will not say which WiFi network is in use, so results could be\n"
+      . "credited to the wrong link and the original could not be restored.\n"
+      . "Run this from an elevated (Administrator) prompt, or turn on Location\n"
+      . "services (Settings > Privacy & security > Location).\n"
+        if $out =~ /location permission|requires elevation/i;
+    my @if = main::parse_netsh_interfaces($out);
+    my ($i) = defined $s->{dev} ? (grep { $_->{name} eq $s->{dev} } @if)
+                                : ((grep { ($_->{state} // '') eq 'connected' } @if), @if);
+    die "no " . (defined $s->{dev} ? "WiFi interface '$s->{dev}'" : 'WiFi interface') . " on this host\n"
+        unless $i;
+    return $i;
+}
+
+sub init {
+    my ($s) = @_;
+    my $i = $s->_iface;
+    $s->{dev} = $i->{name};
+    $s->{orig} = $i->{profile} if ($i->{state} // '') eq 'connected';
+    $s->{orig_bssid} = lc($i->{bssid} // '') if $s->{orig};
+    my ($out) = main::run(qw(netsh.exe wlan show profiles), "interface=$s->{dev}");
+    $s->{profile}{$_} = $_ for $out =~ /^\s+\S.*?Profile\s*:\s(.*?)\s*$/mg;
+    return;
+}
+
+sub scan {
+    my ($s) = @_;
+    my ($out, $rc) = main::run(qw(netsh.exe wlan show networks), "interface=$s->{dev}", 'mode=bssid');
+    die 'WiFi scan: ' . main::first_line($out) . "\n" if $rc;
+    # Strongest AP stands for the SSID; which one Windows uses is read later.
+    my %best;
+    for my $ap (main::parse_netsh_networks($out)) {
+        my $b = $best{ $ap->{ssid} };
+        my $n = ($b ? $b->{aps} : 0) + 1;
+        $b = $best{ $ap->{ssid} } = $ap if !$b || ($ap->{signal} // 0) > ($b->{signal} // 0);
+        $b->{aps} = $n;
+    }
+    for (values %best) {
+        $_->{profile} = $s->{profile}{ $_->{ssid} };
+        $_->{any_bssid} = 1;
+        $_->{active} = 1 if defined $s->{orig} && $_->{ssid} eq $s->{orig};
+    }
+    return values %best;
+}
+
+sub current {
+    my ($s) = @_;
+    my $i = $s->_iface;
+    return unless ($i->{state} // '') eq 'connected';
+    return { ssid => $i->{ssid}, bssid => lc($i->{bssid} // ''), signal => ($i->{signal} // '') =~ /(\d+)/ ? $1 : undef,
+             channel => $i->{channel} };
+}
+
+sub _connect {
+    my ($s, $profile) = @_;
+    my ($out, $rc) = main::run(qw(netsh.exe wlan connect), "name=$profile", "interface=$s->{dev}");
+    return main::first_line($out) || "netsh exit $rc" if $rc;
+    my $end = main::time() + $main::opt{wait};
+    main::sleep(1);
+    while (main::time() < $end) {
+        my $i = $s->_iface;
+        if (($i->{state} // '') eq 'connected' && ($i->{profile} // '') eq $profile) {
+            my ($ip) = $s->ipv4;
+            return if defined $ip && $ip !~ /^169\.254\./;
+        }
+        main::sleep(0.5);
+    }
+    return "not connected after $main::opt{wait}s";
+}
+
+sub join_link { my ($s, $t) = @_; return $s->_connect($t->{profile}) }
+
+# .NET, because it needs neither location permission nor CIM rights. The name
+# goes in by environment variable, never into the command text.
+sub _net {
+    my ($s) = @_;
+    local $ENV{NWS_IF} = $s->{dev};
+    local $ENV{WSLENV} = join ':', grep { length } $ENV{WSLENV} // '', 'NWS_IF';
+    my ($out) = main::run('powershell.exe', '-NoProfile', '-NonInteractive', '-Command', <<'PS');
+$i = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $env:NWS_IF }
+$s = $i.GetIPStatistics()
+"bytes $($s.BytesReceived) $($s.BytesSent)"
+$i.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object { "inet $($_.Address)/$($_.PrefixLength)" }
+PS
+    return $out;
+}
+
+sub ipv4     { return $_[0]->_net =~ m{^inet ([\d.]+)/(\d+)}m ? ($1, $2) : () }
+sub counters { return $_[0]->_net =~ /^bytes (\d+) (\d+)/m ? ($1, $2) : () }
+
+sub check_rights { return }
+
+sub iperf2_target { return $_[1] }
+
+sub iperf_cmd {
+    my ($s) = @_;
+    return @{ $s->{iperf} } if $s->{iperf};
+    my @c = main::have('iperf3') || main::have('iperf3.exe') ? ('iperf3') : ();
+    if (!@c && $^O ne 'linux' && main::have('wsl.exe')) {
+        @c = qw(wsl.exe -e iperf3);
+        @c = () if (main::run(@c, '--version'))[1];
+    }
+    $s->{iperf} = \@c;
+    return @c;
+}
+
+# From WSL the Windows address is not ours to bind; Windows routes the NATed
+# traffic, and the byte counters show whether it chose the WiFi.
+sub iperf_args {
+    my ($s, $ip) = @_;
+    return $^O eq 'linux' || (($s->iperf_cmd)[0] // '') eq 'wsl.exe' ? () : ('-B', $ip);
+}
+
+sub restore {
+    my ($s) = @_;
+    return $s->_connect($s->{orig}) if defined $s->{orig};
+    my ($out, $rc) = main::run(qw(netsh.exe wlan disconnect), "interface=$s->{dev}");
+    return $rc ? main::first_line($out) : undef;
+}
+
+# ---- the measurement ---------------------------------------------------------
+
+package main;
+
+sub pick_backend {
+    my $windows = $^O eq 'cygwin' || $^O eq 'msys';
+    if (!$windows && open my $fh, '<', '/proc/version') { $windows = <$fh> =~ /microsoft/i }
+    if ($windows) {
+        have('netsh.exe') or die "netsh.exe is not on PATH (is WSL interop off?)\n";
+        return Backend::Netsh->new(dev => $opt{device});
+    }
+    have('nmcli') or die "needs NetworkManager (nmcli) to switch links\n";
+    return Backend::Nmcli->new(dev => $opt{device});
+}
+
+sub resolve {
+    my ($host) = @_;
+    my ($err, @r) = getaddrinfo($host, '', { family => AF_INET, socktype => SOCK_STREAM });
+    die "cannot resolve $host: $err\n" if $err;
+    my %seen;
+    return grep { !$seen{$_}++ } map { inet_ntoa((unpack_sockaddr_in($_->{addr}))[1]) } @r;
+}
+
+# Just after joining, ARP and the AP's bridge may need a moment.
+sub wait_server {
+    my ($addr) = @_;
+    my $end = time + 8;
+    while (time < $end) {
+        return 1 if IO::Socket::INET->new(PeerAddr => $addr, PeerPort => $opt{port}, Timeout => 2);
+        sleep 0.3;
+    }
+    return 0;
+}
+
+sub pick_engine {
+    my ($be) = @_;
+    return 'iperf3' if $opt{engine} ne 'iperf' && $be->iperf_cmd;
+    return 'iperf'  if $opt{engine} ne 'iperf3' && (have('iperf') || have('iperf.exe'));
+    die 'no ' . ($opt{engine} eq 'auto' ? 'iperf3 or iperf' : $opt{engine}) . " client is installed\n";
+}
+
+# Did the WiFi interface itself carry what iperf counted?
+sub path_error {
+    my ($addr, $n, $bytes, $before, $after) = @_;
+    return 'cannot read the WiFi byte counters, so the path is unproven' unless @$before && @$after;
+    return "traffic to $addr did not go over the WiFi" if $after->[$n] - $before->[$n] < 0.9 * $bytes;
+    return;
+}
+
+# iperf 2 grew -R (and -B addr%dev) in 2.1.
+sub iperf2_modern {
+    my ($v) = @_;
+    return $v =~ /version (\d+)\.(\d+)/ && ($1 > 2 || $1 == 2 && $2 >= 1) ? 1 : 0;
+}
+
+# Returns down/up in Mbit/s, or error; down is missing if it cannot be tested.
+sub measure {
+    my ($be, $ip, $addr) = @_;
+    $opt{modern} //= $opt{engine} eq 'iperf3' || iperf2_modern((run(qw(iperf -v)))[0]);
+    return { error => 'this iperf is too old to test downloads' } if !$opt{modern} && $opt{by} eq 'down';
+    my %r;
+    for my $dir ($opt{modern} ? 'down' : (), 'up') {
+        my $m = iperf_once($be, $ip, $addr, $dir);
+        return { error => "$dir: $m->{error}" } if $m->{error};
+        $r{$dir} = $m->{mbps};
+    }
+    return \%r;
+}
+
+sub iperf_once {
+    my ($be, $ip, $addr, $dir) = @_;
+    my $v3 = $opt{engine} eq 'iperf3';
+    my @cmd = (($v3 ? ($be->iperf_cmd, '-J', '-O', 1, $be->iperf_args($ip)) : ('iperf', '-y', 'C')),
+               '-c', $v3 || !$opt{modern} ? $addr : $be->iperf2_target($addr),
+               '-p', $opt{port}, '-t', $opt{time}, '-P', $opt{parallel}, $dir eq 'down' ? '-R' : ());
+    unshift @cmd, 'timeout', $opt{time} + 15 if have('timeout');
+    my $r;
+    for my $try (1 .. 4) {
+        my @before = $be->counters;
+        my ($out) = run(@cmd);
+        my @after = $be->counters;
+        $r = $v3 ? parse_iperf($out) : parse_iperf2($out);
+        if ($r->{error}) {
+            last unless $r->{error} =~ /busy/i && $try < 4;
+            sleep 3;
+            next;
+        }
+        my $n = $dir eq 'down' ? 0 : 1;
+        my $e = path_error($addr, $n, $r->{bytes}, \@before, \@after);
+        $r->{error} = $e if $e;
+        last;
+    }
+    return $r;
+}
+
+sub test_link {
+    my ($be, $t, @addrs) = @_;
+    my %r = (ssid => $t->{ssid}, bssid => $t->{bssid}, signal => $t->{signal},
+             profile => $t->{profile}, freq => $t->{freq}, channel => $t->{channel});
+    my $err = $be->join_link($t);
+    return { %r, error => "could not join: $err" } if defined $err;
+
+    my ($ip, $len) = $be->ipv4;
+    return { %r, error => 'joined, but got no IPv4 address' } unless defined $ip;
+    my $addr = pick_addr($ip, $len, @addrs);
+    $r{server} = $addr;
+    return { %r, error => "joined, but $addr:$opt{port} does not answer" } unless wait_server($addr);
+
+    my $m = measure($be, $ip, $addr);
+    %r = (%r, %$m);
+    return \%r if $r{error};
+
+    my $now = $be->current;
+    return { %r, error => 'link dropped during the test' } unless $now;
+    return { %r, error => "ended up on $now->{ssid} $now->{bssid}, result discarded" }
+        if $now->{ssid} ne $t->{ssid} || (!$t->{any_bssid} && $now->{bssid} ne $t->{bssid});
+    if ($t->{any_bssid}) {
+        for (qw(bssid signal channel)) { $r{$_} = $now->{$_} if defined $now->{$_} }
+    }
+    return \%r;
+}
+
+sub band {
+    my ($r) = @_;
+    return "$r->{freq} MHz" if $r->{freq};
+    return defined $r->{channel} ? "ch $r->{channel}" : '-';
+}
+
+sub mb { my ($v) = @_; return defined $v ? sprintf('%.1f', $v) : 'n/a' }
+
+sub printable { my ($s) = @_; $s =~ s/[^\x20-\x7e\x80-\xff]/?/g; return $s }
+
+sub main {
+    my %o;
+    GetOptions(\%o, 'list|l', 'server|s=s', 'engine|e=s', 'port|p=i', 'time|t=i', 'parallel|P=i', 'rounds|r=i', 'by=s',
+               'device|d=s', 'wait=i', 'force', 'json', 'prioritize', 'help|h')
+        or do { print STDERR usage(); return 2 };
+    if ($o{help}) { print usage(); return 0 }
+    %opt = (%opt, %o);
+    if ($opt{engine} !~ /^(?:auto|iperf3?)$/) {
+        print STDERR "net-wifi-speed: --engine takes auto, iperf3 or iperf\n";
+        return 2;
+    }
+    for (grep { defined $opt{$_} } qw(port time parallel wait rounds)) {
+        if ($opt{$_} < 1) { print STDERR "net-wifi-speed: --$_ must be at least 1\n"; return 2 }
+    }
+    if ($opt{by} !~ /^(?:total|down|up)$/) {
+        print STDERR "net-wifi-speed: --by takes total, down or up\n";
+        return 2;
+    }
+    my @pat = @ARGV ? @ARGV : ('scorpius*');
+    $| = 1;
+    $ENV{LC_ALL} = 'C';     # we read these programs' messages
+
+    my ($be, @links, @skipped, @addrs);
+    my $ok = eval {
+        $be = pick_backend();
+        die "--prioritize needs NetworkManager; it is not available on Windows\n"
+            if $opt{prioritize} && !$be->can('prioritize');
+        $be->check_rights unless $opt{list};
+        $be->init;
+        my @found = sort { ($b->{signal} // 0) <=> ($a->{signal} // 0) || $a->{ssid} cmp $b->{ssid} }
+                    grep { glob_match($_->{ssid}, @pat) } $be->scan;
+        @links   = grep {  defined $_->{profile} } @found;
+        @skipped = grep { !defined $_->{profile} } @found;
+        if (!$opt{list}) {
+            $opt{engine} = pick_engine($be);
+            $opt{port} //= $opt{engine} eq 'iperf3' ? 5201 : 5001;
+            # Resolved now, while the original link still gives us DNS.
+            @addrs = resolve($opt{server});
+        }
+        1;
+    };
+    if (!$ok) { print STDERR "net-wifi-speed: $@"; return 2 }
+
+    my %skip;
+    $skip{ $_->{ssid} }++ for @skipped;
+    print STDERR 'net-wifi-speed: ' . printable($_) . ": in range, but "
+        . ($be->{bound}{$_} ? "its profile is tied to $be->{bound}{$_}, not $be->{dev}" : 'no saved profile')
+        . "; skipped\n"
+        for sort keys %skip;
+    if (!@links) {
+        print STDERR "net-wifi-speed: no joinable network in range matches @pat\n";
+        return 1;
+    }
+
+    if ($opt{list}) {
+        if ($opt{json}) {
+            print JSON::PP->new->canonical->pretty->encode(\@links);
+            return 0;
+        }
+        printf "%-20s  %-17s  %-9s  %s\n", qw(SSID BSSID CHANNEL SIGNAL);
+        printf "%-20s  %-17s  %-9s  %s%%%s%s\n", printable($_->{ssid}), $_->{bssid}, band($_),
+            $_->{signal} // '?', ($_->{active} ? '  (in use)' : ''),
+            (($_->{aps} // 1) > 1 ? "  ($_->{aps} APs; Windows picks)" : '') for @links;
+        return 0;
+    }
+
+    my $via = (split ' ', $ENV{SSH_CONNECTION} // '')[2];
+    my ($myip) = $be->ipv4;
+    if (defined $via && defined $myip && $via eq $myip && !$opt{force}) {
+        print STDERR "net-wifi-speed: this ssh session runs over $be->{dev} and would drop;"
+            . " use --force (ideally inside tmux)\n";
+        return 2;
+    }
+
+    printf STDERR "testing %d link%s on %s against %s with %s, %d round%s, about %ds in all\n", scalar @links,
+        (@links == 1 ? '' : 's'), $be->{dev}, $opt{server}, $opt{engine}, $opt{rounds}, ($opt{rounds} == 1 ? '' : 's'),
+        @links * $opt{rounds} * (2 * ($opt{time} + 1) + 6);
+
+    my (%by_link, $sig);
+    {
+        local @SIG{qw(INT TERM HUP)} = (sub { $sig = shift; die "interrupted\n" }) x 3;
+        eval {
+            for my $t ((@links) x $opt{rounds}) {
+                # No second wait for a link that could not even be joined.
+                my $seen = $by_link{ $t->{ssid} . $t->{bssid} };
+                next if $seen && ($seen->[0]{error} // '') =~ /^could not join/;
+                printf STDERR "  %-20s %s ... ", printable($t->{ssid}), $t->{bssid};
+                my $r = test_link($be, $t, @addrs);
+                push @{ $by_link{ $t->{ssid} . $t->{bssid} } }, $r;
+                print STDERR $r->{error} ? "failed: $r->{error}\n"
+                    : sprintf("down %s  up %s Mbit/s\n", map { mb($_) } @$r{qw(down up)});
+            }
+            1;
+        } or print STDERR "\nnet-wifi-speed: $@";
+    }
+    {
+        # Restoring matters more than a second ^C.
+        local @SIG{qw(INT TERM HUP)} = ('IGNORE') x 3;
+        my $err = eval { $be->restore };
+        $err = first_line($@) if $@;
+        print STDERR defined $err
+            ? "net-wifi-speed: WARNING: original connection NOT restored: $err\n"
+            : "original connection restored\n";
+    }
+
+    my @res = map { merge_rounds($opt{by}, @{ $by_link{$_} }) } sort keys %by_link;
+    # Links must be compared on the same thing.
+    if (my @nodown = grep { !$_->{error} && !defined $_->{down} } @res) {
+        print STDERR "net-wifi-speed: no download figure for " . @nodown . ' link(s): this iperf is too old.'
+            . ($opt{by} eq 'total' ? ' Ranking by upload instead.' : '') . "\n";
+        $opt{by} = 'up' if $opt{by} eq 'total';
+    }
+    my @rank = rank($opt{by}, @res);
+    my @prio;
+    if ($opt{prioritize} && $sig) {
+        print STDERR "net-wifi-speed: interrupted, so priorities are unchanged\n";
+    } elsif ($opt{prioritize} && @rank) {
+        @prio = eval { $be->prioritize(@rank) };
+        print STDERR "net-wifi-speed: priorities not set: $@" if $@;
+        print STDERR 'priority ' . printable($_->{ssid}) . ": $_->{old} -> $_->{new}"
+            . (defined $_->{error} ? "  FAILED: $_->{error}" : '') . "\n" for @prio;
+    }
+    if ($opt{json}) {
+        print JSON::PP->new->canonical->pretty->encode(
+            { ($opt{prioritize} ? (priorities => \@prio) : ()), ranked => \@rank, failed => [ grep { $_->{error} } @res ], engine => $opt{engine}, by => $opt{by},
+              interrupted => $sig ? JSON::PP::true() : JSON::PP::false() });
+    } elsif (@rank) {
+        printf "\n%-4s  %-20s  %-17s  %-9s  %-6s  %9s  %9s\n",
+            qw(RANK SSID BSSID CHANNEL SIGNAL DOWN UP);
+        my $n = 0;
+        printf "%-4d  %-20s  %-17s  %-9s  %-6s  %9s  %9s\n", ++$n, printable($_->{ssid}), $_->{bssid},
+            band($_), (defined $_->{signal} ? "$_->{signal}%" : '-'), mb($_->{down}), mb($_->{up}) for @rank;
+        printf "\nfastest (%s): %s via %s, Mbit/s down %s up %s%s\n",
+            ($opt{by} eq 'total' ? 'down+up' : $opt{by}), printable($rank[0]{ssid}), $rank[0]{bssid},
+            mb($rank[0]{down}), mb($rank[0]{up}), ($sig ? '  (interrupted: not every link was tested)' : '');
+    }
+    print STDERR 'net-wifi-speed: ' . printable($_->{ssid}) . " $_->{bssid} varied by more than 2x between rounds;"
+        . " try more --rounds\n" for grep { $_->{unsteady} } @rank;
+    return $sig ? 130 : @rank ? 0 : 1;
+}
+
+exit main() unless caller;
+1;
