@@ -131,6 +131,73 @@ eq(m.lan_addrs('2: eth0    inet 10.0.0.2/24 brd x\n3: wlan0    inet 10.0.1.2/24 
                'wlan0', lambda d: d != 'tun0'), ['10.0.1.2', '10.0.0.2'], 'WiFi address first, VPN left out')
 
 
+# Sound that comes and goes, as Windows sends it: a small stream made by hand.
+def ts(pid, start, body, cc):
+    pad = 184 - len(body)
+    af = b'' if not pad else bytes((pad - 1,)) + (b'\0' + b'\xff' * (pad - 2) if pad > 1 else b'')
+    return bytes((0x47, start << 6 | pid >> 8, pid & 255, (0x30 if pad else 0x10) | cc & 15)) + af + body
+
+
+def pes(sid, t, body):
+    return b'\0\0\1' + bytes((sid,)) + struct.pack('>H', len(body) + 8) + b'\x80\x80\5' + bytes((
+        0x21 | t >> 29 & 14, t >> 22 & 255, 1 | t >> 14 & 254, t >> 7 & 255, 1 | t << 1 & 254)) + body
+
+
+def section(body):
+    return b'\0' + body[:1] + struct.pack('>H', 0xb000 | len(body) + 3) + body[1:] + b'CRC!'
+
+
+PAT = ts(0, 1, section(b'\0' + b'\0\1\xc1\0\0' + b'\0\1\xe1\0'), 0)
+VID, AAC = b'\x1b\xf0\x11\xf0\0', b'\x0f\xf1\0\xf0\0'
+PMT = ts(256, 1, section(b'\2' + b'\0\1\xc1\0\0\xf0\x11\xf0\0' + VID + AAC), 0)
+VP, AP = 0x1011, 0x1100
+
+
+def cast(sound, seconds, base=0, behind=0):
+    """30 frames a second, with sound where sound(t) says so, sent `behind` ticks late."""
+    ev = [(k * 3000, 0, ts(VP, 1, pes(0xe0, (base + k * 3000) % (1 << 33), b'v%05d' % k), k)) for k in range(seconds * 30)]
+    n = 0
+    for k in range(seconds * 90000 // 1920):
+        if sound(k * 1920 / 90000):
+            ev.append((k * 1920 + behind, 1, ts(AP, 1, pes(0xc0, (base + k * 1920) % (1 << 33), m.Silence.FRAME[:12] + b'!'), n)))
+            n += 1
+    return [PAT + PMT] + [e[2] for e in sorted(ev)]
+
+
+def heard(out):
+    """-> times of the sound packets, whether they are numbered in order, how many are real."""
+    p = [out[i:i + 188] for i in range(0, len(out), 188)]
+    a = [x for x in p if (x[1] & 31) << 8 | x[2] == AP]
+    return [m.pes_time(x) for x in a], all((y[3] - x[3]) & 15 == 1 for x, y in zip(a, a[1:])), sum(x.endswith(b'!') for x in a)
+
+
+for what, sound, base in (('a gap', lambda t: t < 1 or t > 4, 0), ('no sound at first', lambda t: t > 3, 0),
+                          ('no sound at all', lambda t: False, 0), ('a gap across the clock wrap', lambda t: t < 1 or t > 4, (1 << 33) - 180000)):
+    q = m.Silence()
+    got = b''.join(q.push(d) for d in cast(sound, 6, base))
+    t, numbered, real = heard(got)
+    steps = {m.ticks(b, a) for a, b in zip(t, t[1:])}
+    ok(steps == {1920} and numbered and m.ticks((base + 540000) % (1 << 33), t[-1]) < 18000 and m.ticks(t[0], base) < 1920,
+       'silence fills ' + what, (steps, numbered, t[:2], t[-1:]))
+    ok(real >= sum(map(sound, (k / 46.875 for k in range(281)))) - 1, '... and no real sound is lost', real)
+src = cast(lambda t: True, 3)
+q = m.Silence()
+ok(b''.join(q.push(d) for d in src) == b''.join(src) and not q.filled, 'steady sound passes untouched')
+q = m.Silence()
+t, numbered, real = heard(b''.join(q.push(d) for d in cast(lambda t: True, 6, behind=27000)))
+ok({b - a for a, b in zip(t, t[1:])} == {1920} and numbered and real > 240, 'sound that trails the picture: learns to wait for it', (real, q.filled))
+q = m.Silence()
+src = cast(lambda t: t < 1 or t > 14, 16)
+scrap = next(i for i, d in enumerate(src) if d[1] & 31 == AP >> 8 and m.pes_time(d) > 900000)
+src.insert(scrap, ts(AP, 1, pes(0xc0, 92160, m.Silence.FRAME), 0))
+t, _, _ = heard(b''.join(map(q.push, src)))
+ok({b - a for a, b in zip(t, t[1:])} == {1920} and q.wait == 13500, 'a scrap of old sound does not turn the clock back', q.wait)
+q = m.Silence()
+src = [PAT + ts(256, 1, section(b'\2' + b'\0\1\xc1\0\0\xf0\x11\xf0\0' + VID), 0)] + cast(lambda t: False, 2)[1:]
+ok(b''.join(map(q.push, src)) == b''.join(src), 'a stream without a sound track is left alone')
+ok(q.push(b'junk' * 100) == b'junk' * 100, 'and so is anything else')
+
+
 # ---- a pretend sender ----------------------------------------------------------
 class Sender:
     def __init__(self, port, connect_from='127.0.0.1', sid=SID):

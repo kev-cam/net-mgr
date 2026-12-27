@@ -43,6 +43,7 @@ import uuid
 import zlib
 
 MICE_PORT = 7250
+TS = 188                                 # bytes in a transport stream packet
 RTSP_PORT = 7236
 SOURCE_READY, STOP_PROJECTION, SECURITY_HANDSHAKE, SESSION_REQUEST = 1, 2, 3, 4
 TLV_NAME, TLV_RTSP_PORT, TLV_SOURCE_ID = 0, 2, 3
@@ -422,6 +423,135 @@ class Reorder:
         return out
 
 
+# ---- sound ---------------------------------------------------------------------
+
+def pes_time(p):
+    """The PTS in a TS packet that starts a PES packet, or None."""
+    i = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+    if i + 14 > TS or p[i:i + 3] != b'\0\0\1' or not p[i + 7] & 0x80:
+        return None
+    return (p[i + 9] >> 1 & 7) << 30 | p[i + 10] << 22 | (p[i + 11] >> 1) << 15 | p[i + 12] << 7 | p[i + 13] >> 1
+
+
+def ticks(a, b):
+    """a - b on the 33-bit 90 kHz clock."""
+    return ((a - b + (1 << 32)) & (1 << 33) - 1) - (1 << 32)
+
+
+class Silence:
+    """Windows sends no sound while nothing plays. Players time the picture by the
+    sound, so it freezes with it; put silent AAC frames where the sound is missing."""
+    # One frame, 48 kHz stereo: the only format we offer in wfd_audio_codecs.
+    FRAME = bytes.fromhex('fff14c8001bffc211004608c1c')
+    STEP = 1920                              # 1024 samples, in 90 kHz ticks
+
+    def __init__(self, wait=13500):
+        self.wait = wait                     # how far sound may trail before we step in
+        self.pmt = self.audio = self.video = None
+        self.due = None                      # when the next sound frame should start
+        self.last, self.shift, self.real, self.skip = 15, 0, False, False
+        self.filled = 0
+
+    def tables(self, pid, p):
+        i = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+        i += 1 + p[i]                        # pointer field
+        end = min(TS, i + 3 + ((p[i + 1] & 15) << 8 | p[i + 2])) - 4
+        if pid == 0:
+            i += 8
+            while i + 4 <= end:
+                if p[i] or p[i + 1]:
+                    self.pmt = (p[i + 2] & 31) << 8 | p[i + 3]
+                i += 4
+            return
+        i += 12 + ((p[i + 10] & 15) << 8 | p[i + 11])
+        audio = video = None
+        while i + 5 <= end:
+            kind, es = p[i], (p[i + 1] & 31) << 8 | p[i + 2]
+            if kind == 0x0f:
+                audio = audio or es
+            elif kind == 0x1b:
+                video = video or es
+            i += 5 + ((p[i + 3] & 15) << 8 | p[i + 4])
+        self.audio, self.video = audio, video
+
+    def frame(self, t):
+        pes = b'\0\0\1\xc0' + struct.pack('>H', 8 + len(self.FRAME)) + b'\x80\x80\x05' + bytes((
+            0x21 | t >> 29 & 14, t >> 22 & 255, 1 | t >> 14 & 254, t >> 7 & 255, 1 | t << 1 & 254)) + self.FRAME
+        self.last = self.last + 1 & 15
+        self.shift += 1
+        self.filled += 1
+        pad = TS - 4 - len(pes)
+        return bytes((0x47, 0x40 | self.audio >> 8, self.audio & 255, 0x30 | self.last, pad - 1, 0)) \
+            + b'\xff' * (pad - 2) + pes
+
+    def sound(self, p):
+        """A packet of real sound: renumbered, or nothing if we already filled its place."""
+        first = b''
+        if p[1] & 0x40:
+            t = pes_time(p)
+            if t is not None:
+                late = ticks(self.due, t) if self.due is not None else 0
+                again, self.skip = self.skip, late > self.STEP // 2
+                if self.skip:
+                    # We were too quick, so allow more time; but not for the odd scrap
+                    # held back until the sound resumes.
+                    if not again and late < 90000:
+                        self.wait = min(self.wait + late, 45000)
+                else:
+                    while self.due is not None and self.STEP <= ticks(t, self.due) < 90000:
+                        first += self.frame(self.due & (1 << 33) - 1)
+                        self.due += self.STEP
+                    i = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+                    self.due = t + self.STEP * self.frames(p, i)
+        if not self.real:                    # carry on from our own numbering
+            self.real, self.shift = True, self.last + 1 - (p[3] & 15)
+        if self.skip:
+            self.shift -= p[3] >> 4 & 1
+            return b''
+        self.last = (p[3] & 15) + self.shift & 15
+        return first + p[:3] + bytes((p[3] & 0xf0 | self.last,)) + p[4:]
+
+    @staticmethod
+    def frames(p, i):
+        """How many sound frames the PES packet starting at p[i] holds, by size."""
+        size, j = p[i + 4] << 8 | p[i + 5], i + 9 + p[i + 8]
+        if not size or j + 6 > TS or p[j] != 0xff:
+            return 1
+        one = (p[j + 3] & 3) << 11 | p[j + 4] << 3 | p[j + 5] >> 5
+        return max(1, round((size - 3 - p[i + 8]) / one)) if one else 1
+
+    def push(self, data):
+        out, start = [], 0
+        for i in range(0, len(data) - TS + 1, TS):
+            if data[i] != 0x47:
+                return data                  # not aligned as expected: hands off
+            pid = (data[i + 1] & 31) << 8 | data[i + 2]
+            if pid == self.video:
+                if not data[i + 1] & 0x40 or not self.audio:
+                    continue
+                t = pes_time(data[i:i + TS])
+                if t is None:
+                    continue
+                if self.due is None or abs(ticks(t, self.due)) > 10 * 90000:
+                    self.due = t             # the start, or a new clock
+                if ticks(t, self.due) > self.wait:
+                    out.append(data[start:i])
+                    start = i
+                    while ticks(t, self.due) > self.wait:
+                        out.append(self.frame(self.due & (1 << 33) - 1))
+                        self.due += self.STEP
+            elif pid == self.audio and pid:
+                out.append(data[start:i])
+                start = i + TS
+                out.append(self.sound(data[i:i + TS]))
+            elif data[i + 1] & 0x40 and (pid == 0 or pid == self.pmt):
+                try:
+                    self.tables(pid, data[i:i + TS])
+                except IndexError:
+                    pass
+        return b''.join(out) + data[start:] if out else data
+
+
 class Feed(threading.Thread):
     """Writes to the player, which reads nothing while it starts up: without a
     queue in between, the socket overflows and the first seconds are damaged."""
@@ -501,7 +631,7 @@ class Player(threading.Thread):
             self.sock.settimeout(0.5)
         self.stop = threading.Event()
         self.packets = self.bytes = 0
-        self.order = Reorder()
+        self.order, self.quiet = Reorder(), Silence()
 
     def run(self):
         feed, asked, why, started, settled = None, 0.0, None, 0.0, False
@@ -529,7 +659,7 @@ class Player(threading.Thread):
                 self.bytes += len(got[1])
                 lost = self.order.lost
                 for data in self.order.push(*got):
-                    feed.put(data)
+                    feed.put(self.quiet.push(data))
                 # Without a fresh key frame a loss smears until the next one.
                 if self.order.lost != lost and time.monotonic() - asked > 1:
                     asked = time.monotonic()
@@ -575,7 +705,7 @@ def placement(player, s):
 def managed():
     """Does a window manager run? Without one, windows have no title bar to close them by."""
     try:
-        out = subprocess.run(['xprop', '-root', '_NET_SUPPORTING_WM_CHECK'], capture_output=True, text=True, timeout=5)
+        out = subprocess.run(['xprop', '-root', '_NET_SUPPORTING_WM_CHECK'], capture_output=True, text=True, timeout=1)
     except (OSError, subprocess.TimeoutExpired):
         return True
     return out.returncode != 0 or 'window id' in out.stdout
@@ -674,7 +804,8 @@ class Receiver:
             slot = min(set(range(self.opt.max)) - set(self.slots.values()))
             self.slots[key] = slot
             player = Player(peer, player_command(self.opt.player, name, alone and self.opt.fullscreen,
-                                                 screen if several > 1 else None, slot, managed()),
+                                                 screen if several > 1 else None, slot,
+                                                 self.opt.player != 'mpv' or managed()),
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
                             lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
             rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
