@@ -298,6 +298,7 @@ try:
     ok('200' in r1[0] and 'org.wfa.wfd1.0' in r1[1].get('public', ''), 'M1 answered', r1)
     ok(m2[0].startswith('OPTIONS *') and m2[1].get('require') == 'org.wfa.wfd1.0', 'M2 sent', m2)
     ok('AAC' in m3[2] and snd.rtp % 2 == 0, 'M3 capabilities', m3)
+    ok(m.POINTER not in m3[2], '... with nothing of ours that was not asked for', m3)
     ok(m6[0] == 'SETUP rtsp://127.0.0.1/wfd1.0/streamid=0 RTSP/1.0' and str(snd.rtp) in m6[1]['transport'], 'M6', m6)
     ok(m7[0].startswith('PLAY') and m7[1].get('session') == '6B8B4567', 'M7 carries the session', m7)
     snd.stream(data)
@@ -355,6 +356,47 @@ finally:
         p.kill()
         code = 'hung'
 eq(code, 0, 'stops cleanly during a session')
+
+# ---- the mouse -----------------------------------------------------------------
+eq(m.spot(960, 540, (1920, 1080), (1920, 1080)), (0.5, 0.5), 'the middle is the middle')
+eq(m.spot(0, 60, (800, 720), (800, 600)), (0.0, 0.0), 'the picture starts below its black bar')
+ok(m.spot(400, 10, (800, 720), (800, 600))[1] < 0, '... and the bar is outside')
+
+
+class Display:
+    """In place of X: a desktop where window 5 is 600x400 at 100,50, or under another."""
+    d, root, x, covered = None, 1, type('', (), {'__getattr__': lambda self, name: lambda *a: 0})(), False
+
+    def geometry(self, w):
+        return 0, 0, 600, 400
+
+    def translate(self, w, to, x, y):
+        return (100, 50, 0) if w == 5 else (x, y, 7 if self.covered else 5)
+
+    def tree(self, w):
+        return self.root, []
+
+
+def hand(source, *words, covered=False, shape=(1600, 900, 0, 0)):
+    did, h = [], m.Hand.__new__(m.Hand)
+    h.x, h.window, h.held, h.inside, h.told = Display(), 5 if source == 'window' else None, set(), False, True
+    h.x.covered = covered
+    h.t = type('', (), {'XTestFakeMotionEvent': lambda self, d, s, x, y, t: did.append((x, y)),
+                        'XTestFakeButtonEvent': lambda self, d, b, down, t: did.append('%s%d' % ('+' if down else '-', b))})()
+    for w in words:
+        h.do(w, (1920, 1080), shape)
+    return did
+
+
+eq(hand('screen', 'move 0.5 0.5; down 1', 'move 0.25 0.5; up 1'), [(800, 450), '+1', (400, 450), '-1'], 'a drag')
+eq(hand('screen', 'move 0.5 0.5', 'down 4; up 4; up 4; down 0; down 99; down x; fly 1 2; move nan 0; move 1e999 0; move 1'),
+   [(800, 450), '+4', '-4'], 'the wheel; nonsense left out')
+eq(hand('screen', 'move 0.5 0.5; down 1; move 7 0.5; up 1; move 7 0.5; down 1'), [(800, 450), '+1', (1599, 450), '-1'],
+   'a drag stops at the edge, and nothing outside it')
+eq(hand('window', 'move 0.5 0.5; down 1; up 1'), [(400, 250), '+1', '-1'], 'a click in one window')
+eq(hand('window', 'move 0.01 0.5; down 1; up 1'), [], '... not beside it')
+eq(hand('window', 'move 0.5 0.5; down 1; up 1', covered=True), [(400, 250)], '... nor on one that covers it')
+eq(hand('screen', 'move 0.5 0.5; down 1', shape=None), [], 'nothing when it is gone')
 
 # ---- projecting ----------------------------------------------------------------
 mode = m.choose_mode('40 00 02 10 0001ffff 1fffffff 00000fff 00 0000 0000 00 none none, 01 04 00000001 0 0')

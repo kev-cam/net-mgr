@@ -31,6 +31,9 @@
 #                         the session it runs in (Remote Desktop's too, while that
 #                         is connected), without sound; needs ffmpeg.exe, and
 #                         Windows' firewall to let TCP 7236 in.
+#                         From one Linux net-mira to another that uses VLC, the
+#                         mouse works in the picture there too, for anyone who can
+#                         reach it (--no-mouse, at either end: it does not).
 #
 # The conversation, once a sender picks us:
 #   sender -> us :7250   SOURCE_READY, naming its RTSP port
@@ -297,10 +300,10 @@ async def read_rtsp(reader):
 class Rtsp:
     """The receiver's end of one WFD session. Runs until either side ends it."""
 
-    def __init__(self, reader, writer, name, rtp_port, on_play=None, screen=FULL_HD):
+    def __init__(self, reader, writer, name, rtp_port, on_play=None, screen=FULL_HD, on_pointer=None):
         self.r, self.w = reader, writer
         self.name, self.rtp_port, self.on_play = name, rtp_port, on_play
-        self.screen, self.asked_at = screen, None
+        self.screen, self.asked_at, self.on_pointer = screen, None, on_pointer
         self.cseq, self.pending = 0, {}
         self.url = 'rtsp://localhost/wfd1.0/streamid=0'
         self.session = None
@@ -326,6 +329,11 @@ class Rtsp:
     def request_idr(self):
         if self.playing:
             self.request('SET_PARAMETER', self.url, body='wfd_idr_request\r\n')
+
+    def pointer(self, words):
+        # (what a sender that hangs does not take is not worth keeping)
+        if self.playing and self.w.transport.get_write_buffer_size() < 1 << 16:
+            self.request('SET_PARAMETER', self.url, body='%s: %s\r\n' % (POINTER, words))
 
     def teardown(self):
         if self.session:
@@ -353,7 +361,8 @@ class Rtsp:
             self.send(ok, [seq, ('Public', 'org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER')])
             self.request('OPTIONS', '*', [('Require', 'org.wfa.wfd1.0')])
         elif method == 'GET_PARAMETER':                             # M3; no body = keep-alive
-            self.send(ok, [seq], answer_params(body, our_params(self.name, self.rtp_port, self.screen)))
+            self.send(ok, [seq], answer_params(body, {**our_params(self.name, self.rtp_port, self.screen),
+                                                      POINTER: 'yes' if self.on_pointer else 'none'}))
             if body.strip():
                 self.asked_at = time.monotonic()
         elif method == 'SET_PARAMETER':                             # M4, M5 and later changes
@@ -366,6 +375,9 @@ class Rtsp:
                 # given set of answers, so they must not change between sessions.
                 log('the sender took %.1f s to choose' % (time.monotonic() - self.asked_at),
                     '; '.join('%s: %s' % i for i in p.items() if 'video_formats' in i[0]))
+            m = re.fullmatch(r'([1-9]\d{1,4})x([1-9]\d{1,4})', p.get(POINTER, ''))
+            if m and self.on_pointer:
+                self.on_pointer(int(m.group(1)), int(m.group(2)))
             self.send(ok, [seq])
             return self.on_trigger(p.get('wfd_trigger_method', '').upper())
         elif method == 'TEARDOWN':
@@ -652,6 +664,7 @@ class Player(threading.Thread):
             self.sock.settimeout(0.5)
         self.stop = threading.Event()
         self.packets = self.bytes = 0
+        self.pid = None                      # the player's
         self.order, self.quiet = Reorder(), Silence()
 
     def run(self):
@@ -675,6 +688,7 @@ class Player(threading.Thread):
                     self.on_loss()
                 if feed is None:
                     feed, started = Feed(self.command), time.monotonic()
+                    self.pid = feed.proc.pid
                 settled = settled or time.monotonic() - started > 2 * self.patience
                 self.packets += 1
                 self.bytes += len(got[1])
@@ -695,6 +709,266 @@ class Player(threading.Thread):
                     log('the player fell behind: %d packets thrown away' % feed.dropped)
         if why and not self.stop.is_set():
             self.on_close(why)
+
+
+# ---- the mouse, from the receiver's picture back to the sender -----------------
+#
+# Between two net-miras on X only, and in words of our own: Miracast's back
+# channel (UIBC) has no right button in its simple form, and wants a connection
+# more. The receiver answers M3's "net_mira_pointer" with yes; the sender's M4
+# turns it on and gives the size of the picture; then the receiver sends
+#   SET_PARAMETER  net_mira_pointer: move 0.51234 0.20312; down 1; up 1
+# with places as fractions of the picture, and the wheel as buttons 4 to 7.
+
+POINTER = 'net_mira_pointer'
+WID = ctypes.c_ulong
+
+
+class XPointerEvent(ctypes.Structure):       # XButtonEvent; XMotionEvent is the same up to state
+    _fields_ = [('type', ctypes.c_int), ('serial', WID), ('sent', ctypes.c_int), ('display', ctypes.c_void_p),
+                ('window', WID), ('root', WID), ('subwindow', WID), ('time', WID),
+                ('x', ctypes.c_int), ('y', ctypes.c_int), ('x_root', ctypes.c_int), ('y_root', ctypes.c_int),
+                ('state', ctypes.c_uint), ('button', ctypes.c_uint), ('same_screen', ctypes.c_int)]
+
+
+class XClientMessage(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('serial', WID), ('sent', ctypes.c_int), ('display', ctypes.c_void_p),
+                ('window', WID), ('what', WID), ('format', ctypes.c_int), ('data', ctypes.c_long * 5)]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [('type', ctypes.c_int), ('pointer', XPointerEvent), ('message', XClientMessage),
+                ('pad', ctypes.c_long * 24)]
+
+
+class XDisplay:
+    """The little of Xlib needed here. One thread each. Errors are ignored: a
+    window can go at any moment, and Xlib would end the program over it."""
+
+    ignore = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+
+    def __init__(self, name=None):
+        x = self.x = ctypes.CDLL('libX11.so.6')
+        for f, result, args in (
+                ('XOpenDisplay', ctypes.c_void_p, 's'), ('XDefaultRootWindow', WID, 'd'), ('XPending', None, 'd'),
+                ('XConnectionNumber', None, 'd'), ('XCloseDisplay', None, 'd'), ('XFlush', None, 'd'),
+                ('XSync', None, 'di'), ('XNextEvent', None, 'dp'), ('XFree', None, 'p'),
+                ('XQueryTree', None, 'dwpppp'), ('XGetGeometry', None, 'dwppppppp'),
+                ('XTranslateCoordinates', None, 'dwwiippp'), ('XInternAtom', WID, 'dsi'),
+                ('XGetWindowProperty', None, 'dwwlliwppppp'), ('XSendEvent', None, 'dwilp'),
+                ('XCreateWindow', WID, 'dwiiuuuiuplp'), ('XSelectInput', None, 'dwl'), ('XMapRaised', None, 'dw'),
+                ('XRaiseWindow', None, 'dw'), ('XMoveResizeWindow', None, 'dwiiuu'), ('XDestroyWindow', None, 'dw'),
+                ('XCreateFontCursor', WID, 'du'), ('XDefineCursor', None, 'dww')):
+            f = getattr(x, f)
+            f.restype = result or ctypes.c_int
+            f.argtypes = [{'s': ctypes.c_char_p, 'd': ctypes.c_void_p, 'p': ctypes.c_void_p, 'w': WID,
+                           'i': ctypes.c_int, 'u': ctypes.c_uint, 'l': ctypes.c_long}[a] for a in args]
+        x.XSetErrorHandler(self.ignore)
+        self.d = x.XOpenDisplay(name.encode() if name else None)
+        if not self.d:
+            raise OSError('cannot open the X display')
+        self.root = x.XDefaultRootWindow(self.d)
+
+    def close(self):
+        self.x.XCloseDisplay(self.d)
+
+    def tree(self, w):
+        """-> (parent, [children, the topmost last]); (0, []) when it is gone."""
+        root, parent, kids, n = WID(), WID(), ctypes.POINTER(WID)(), ctypes.c_uint()
+        if not self.x.XQueryTree(self.d, w, ctypes.byref(root), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(n)):
+            return 0, []
+        out = kids[:n.value] if kids else []
+        if kids:
+            self.x.XFree(kids)
+        return parent.value, out
+
+    def geometry(self, w):
+        """-> (x, y in its parent, width, height), or None."""
+        root, x, y = WID(), ctypes.c_int(), ctypes.c_int()
+        v = [ctypes.c_uint() for _ in range(4)]
+        ok = self.x.XGetGeometry(self.d, w, *map(ctypes.byref, [root, x, y] + v))
+        return (x.value, y.value, v[0].value, v[1].value) if ok else None
+
+    def translate(self, w, to, x, y):
+        """-> (x, y, the child of `to` that is there)."""
+        a, b, child = ctypes.c_int(), ctypes.c_int(), WID()
+        self.x.XTranslateCoordinates(self.d, w, to, int(x), int(y), *map(ctypes.byref, (a, b, child)))
+        return a.value, b.value, child.value
+
+    def pid(self, w):
+        kind, fmt, n, rest, data = WID(), ctypes.c_int(), WID(), WID(), ctypes.POINTER(WID)()
+        self.x.XGetWindowProperty(self.d, w, self.x.XInternAtom(self.d, b'_NET_WM_PID', 0), 0, 1, 0, 6,  # CARDINAL
+                                  *map(ctypes.byref, (kind, fmt, n, rest, data)))
+        out = data[0] if data and n.value and fmt.value == 32 else None
+        if data:
+            self.x.XFree(data)
+        return out
+
+
+class Pointer(threading.Thread):
+    """At the receiver: takes the mouse over VLC's picture and passes it on. An
+    invisible window over the picture catches it, so that VLC does not act on
+    the clicks as well; its menus and controls are outside, and stay as they are."""
+
+    def __init__(self, pid, w, h, send):
+        super().__init__(daemon=True)
+        self.pid, self.shape, self.send = pid, (w, h), send
+        self.stop = threading.Event()
+        self.cover, self.parent, self.size = 0, 0, None
+
+    def picture(self, x, pid):
+        """-> the window VLC shows video in: it is made by another connection
+        than the windows around it, which shows in its number."""
+        def look(w, owner, depth):
+            for k in reversed(x.tree(w)[1]):
+                if owner and k >> 21 != owner and k != self.cover:
+                    return k
+                found = depth and look(k, owner or (k >> 21 if x.pid(k) == pid else 0), depth - 1)
+                if found:
+                    return found
+            return 0
+        return look(x.root, 0, 9)
+
+    def place(self, x):
+        """Keep the cover over the picture, which moves when VLC goes full screen."""
+        w = self.picture(x, self.pid()) if self.pid() else 0
+        parent, g = (x.tree(w)[0], x.geometry(w)) if w else (0, None)
+        if not g:
+            parent = 0
+        if self.cover and (parent != self.parent or x.tree(self.cover)[0] != parent):
+            x.x.XDestroyWindow(x.d, self.cover)
+            self.cover = 0
+        if parent and not self.cover:        # 2: InputOnly
+            self.cover = x.x.XCreateWindow(x.d, parent, *g, 0, 0, 2, None, 0, None)
+            x.x.XSelectInput(x.d, self.cover, 1 << 2 | 1 << 3 | 1 << 6)      # press, release, motion
+            x.x.XDefineCursor(x.d, self.cover, x.x.XCreateFontCursor(x.d, 68))    # an arrow
+            x.x.XMapRaised(x.d, self.cover)
+        elif self.cover:
+            if g != self.size:
+                x.x.XMoveResizeWindow(x.d, self.cover, *g)
+            if x.tree(parent)[1][-1:] != [self.cover]:
+                x.x.XRaiseWindow(x.d, self.cover)
+        self.parent, self.size = parent, g
+        x.x.XFlush(x.d)
+
+    def run(self):
+        try:
+            x = XDisplay()
+        except OSError as e:
+            return log('no mouse:', e)
+        event, look, sent, moved, words = XEvent(), 0.0, 0.0, None, []
+        while not self.stop.is_set():
+            now = time.monotonic()
+            if now > look:
+                self.place(x)
+                look = now + 0.5
+            if not x.x.XPending(x.d):
+                select.select([x.x.XConnectionNumber(x.d)], [], [], 0.015 if moved else 0.25)
+            while x.x.XPending(x.d):
+                x.x.XNextEvent(x.d, ctypes.byref(event))
+                e = event.pointer
+                if e.type not in (4, 5, 6) or e.sent or e.window != self.cover:
+                    continue
+                moved = 'move %.5f %.5f' % spot(e.x, e.y, self.size[2:], self.shape)
+                if e.type != 6:
+                    words += [moved, '%s %d' % ('down' if e.type == 4 else 'up', e.button)]
+                    moved = None
+            # Clicks go at once, movement 60 times a second.
+            if words or moved and time.monotonic() - sent > 0.015:
+                self.send('; '.join(words + ([moved] if moved else [])))
+                sent, moved, words = time.monotonic(), None, []
+        x.close()
+
+
+def spot(x, y, outer, inner):
+    """A place in a window that shows a picture fitted into it -> the place in
+    the picture, as fractions; outside 0..1 on the black bars."""
+    scale = min(outer[0] / inner[0], outer[1] / inner[1]) or 1
+    w, h = inner[0] * scale, inner[1] * scale
+    return (x - (outer[0] - w) / 2) / w, (y - (outer[1] - h) / 2) / h
+
+
+class Hand:
+    """At the sender: does here what the receiver's mouse did there. When one
+    window is projected, only that window can be clicked."""
+
+    def __init__(self, display, source):
+        self.x = XDisplay(display)
+        self.t = ctypes.CDLL('libXtst.so.6')
+        self.t.XTestQueryExtension.argtypes = [ctypes.c_void_p] * 5
+        self.t.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, WID]
+        self.t.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, WID]
+        if not self.t.XTestQueryExtension(self.x.d, *(ctypes.byref(ctypes.c_int()) for _ in range(4))):
+            raise OSError('this X display has no XTEST')
+        self.window = int(source[7:], 16) if source.startswith('window:') else None
+        self.held, self.inside, self.told = set(), False, False
+
+    def area(self, shape):
+        """-> (width, height, x, y) on the desktop of what is projected."""
+        if not self.window:
+            return shape
+        g = self.x.geometry(self.window)
+        return g and g[2:] + self.x.translate(self.window, self.x.root, 0, 0)[:2]
+
+    def reachable(self, x, y):
+        """Is the projected window on top at this place? If not, bring it up."""
+        top = self.window
+        while True:
+            parent = self.x.tree(top)[0]
+            if not parent:
+                return False
+            if parent == self.x.root:
+                break
+            top = parent
+        for i in range(12):
+            if self.x.translate(self.x.root, self.x.root, x, y)[2] == top:
+                return True
+            if i == 0:
+                e = XEvent()
+                e.message = XClientMessage(33, 0, 1, self.x.d, self.window,
+                                           self.x.x.XInternAtom(self.x.d, b'_NET_ACTIVE_WINDOW', 0), 32, (2, 0, 0, 0, 0))
+                self.x.x.XSendEvent(self.x.d, self.x.root, 0, 1 << 19 | 1 << 20, ctypes.byref(e))
+                self.x.x.XRaiseWindow(self.x.d, self.window)
+                self.x.x.XFlush(self.x.d)
+            time.sleep(0.025)
+        return False
+
+    def do(self, text, frame, shape):
+        """text: what came; frame: the size of the picture; shape: Capture's."""
+        for word in text.split(';')[:200]:
+            word = word.split()
+            if word[:1] == ['move'] and len(word) == 3:
+                area = self.area(shape) if shape else None
+                try:
+                    fx, fy = float(word[1]), float(word[2])
+                except ValueError:
+                    continue
+                if not area or not (abs(fx) < 100 and abs(fy) < 100):
+                    self.inside = False
+                    continue
+                w, h, left, top = area
+                x, y = spot(fx * frame[0], fy * frame[1], frame, (w, h))
+                self.inside = 0 <= x < 1 and 0 <= y < 1
+                if self.inside or self.held:
+                    self.at = (left + min(max(int(x * w), 0), w - 1), top + min(max(int(y * h), 0), h - 1))
+                    self.t.XTestFakeMotionEvent(self.x.d, -1, *self.at, 0)
+            elif len(word) == 2 and word[0] in ('down', 'up') and re.fullmatch('[1-9]', word[1]):
+                button, down = int(word[1]), word[0] == 'down'
+                if down and (not self.inside or self.window and not self.held and not self.reachable(*self.at)):
+                    if self.inside and not self.told:
+                        log('a click was left out: another window is over the projected one')
+                        self.told = True
+                    continue
+                if down != (button in self.held):
+                    (self.held.add if down else self.held.remove)(button)
+                    self.t.XTestFakeButtonEvent(self.x.d, button, down, 0)
+        self.x.x.XFlush(self.x.d)
+
+    def close(self):
+        for b in self.held:
+            self.t.XTestFakeButtonEvent(self.x.d, b, 0, 0)
+        self.x.x.XSync(self.x.d, 0)
+        self.x.close()
 
 
 # ---- the receiver --------------------------------------------------------------
@@ -816,7 +1090,14 @@ class Receiver:
 
     async def session(self, key, port, name, over, end):
         loop, peer = asyncio.get_running_loop(), key[0]
-        player = rtsp = writer = None
+        player = rtsp = writer = mouse = None
+
+        def on_pointer(w, h):
+            nonlocal mouse
+            if not mouse:
+                mouse = Pointer(lambda: player.pid, w, h, lambda t: loop.call_soon_threadsafe(rtsp.pointer, t))
+                mouse.start()
+                log('the mouse works in the picture')
         log('%s (%s) is connecting' % (name, peer))
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(peer, port), 10)
@@ -834,7 +1115,7 @@ class Receiver:
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
                             lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
             rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
-                        shape)
+                        shape, on_pointer if self.opt.player == 'vlc' and not self.opt.no_mouse else None)
             player.start()
             talk = asyncio.create_task(rtsp.run())
             await asyncio.wait({talk, over}, return_when=asyncio.FIRST_COMPLETED)
@@ -852,6 +1133,8 @@ class Receiver:
         except (Bad, OSError, asyncio.IncompleteReadError) as e:
             why = str(e) or type(e).__name__
         finally:
+            if mouse:
+                mouse.stop.set()
             if player:
                 player.stop.set()
                 if player.is_alive():
@@ -1113,6 +1396,7 @@ class Capture(threading.Thread):
         self.sock.bind(('', 0))
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
         self.port, self.to = self.sock.getsockname()[1], to
+        self.now = None                      # the shape being captured
         self.seq, self.ssrc, self.packets = 0, os.urandom(4), 0
 
     def shape(self):
@@ -1141,7 +1425,7 @@ class Capture(threading.Thread):
         why, fails = None, 0
         try:
             while not self.stop.is_set() and not why:
-                shape = self.shape()
+                shape = self.now = self.shape()
                 if shape is None:
                     why = 'what was projected is gone'
                 elif not shape:
@@ -1199,9 +1483,10 @@ class SourceRtsp(Rtsp):
 
     ROOT = 'rtsp://localhost/wfd1.0'
 
-    def __init__(self, reader, writer, address, want_sound, start_capture):
+    def __init__(self, reader, writer, address, want_sound, start_capture, hand=None):
         super().__init__(reader, writer, '', 0)
         self.address, self.want_sound, self.start_capture = address, want_sound, start_capture
+        self.hand = hand
         self.sink, self.mode, self.sound, self.rtp, self.capture = {}, None, False, 0, None
 
     async def run(self):
@@ -1239,19 +1524,23 @@ class SourceRtsp(Rtsp):
             self.mode = choose_mode(self.sink.get('wfd_video_formats', ''))
             m = re.search(r'unicast\s+(\d+)', self.sink.get('wfd_client_rtp_ports', ''))
             self.rtp = int(m.group(1)) if m else 0
+            if self.sink.get(POINTER) != 'yes':
+                self.hand = None
             self.sound = self.want_sound and 'AAC' in self.sink.get('wfd_audio_codecs', '')
             self.request('SET_PARAMETER', self.ROOT, body=''.join('%s: %s\r\n' % i for i in (
                 ('wfd_video_formats', self.mode[3]),
                 ('wfd_audio_codecs', 'AAC 00000001 00' if self.sound else 'none'),
                 ('wfd_presentation_URL', 'rtsp://%s/wfd1.0/streamid=0 none' % self.address),
-                ('wfd_client_rtp_ports', self.sink.get('wfd_client_rtp_ports', '')))))
+                ('wfd_client_rtp_ports', self.sink.get('wfd_client_rtp_ports', '')))
+                + (((POINTER, '%dx%d' % self.mode[:2]),) if self.hand else ())))
             self.request('SET_PARAMETER', self.ROOT, body='wfd_trigger_method: SETUP\r\n')
 
     def on_request(self, start, headers, body):
         method, ok, seq = start.split(' ')[0], 'RTSP/1.0 200 OK', ('CSeq', headers.get('cseq', '0'))
         if method == 'OPTIONS':
             self.send(ok, [seq, ('Public', 'org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER')])
-            self.request('GET_PARAMETER', self.ROOT, body='wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\n')
+            self.request('GET_PARAMETER', self.ROOT, body='wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\n' +
+                         (POINTER + '\r\n' if self.hand else ''))
         elif method == 'SETUP' and self.mode:
             m = re.search(r'client_port=(\d+)', headers.get('transport', ''))
             port = int(m.group(1)) if m else self.rtp
@@ -1266,8 +1555,12 @@ class SourceRtsp(Rtsp):
             if not self.playing:
                 self.playing = True
                 self.capture.start()
-                log('projecting at %dx%d, %d frames a second%s' % (*self.mode[:3], '' if self.sound else ', no sound'))
+                log('projecting at %dx%d, %d frames a second%s%s' % (
+                    *self.mode[:3], '' if self.sound else ', no sound', '; the mouse works there' if self.hand else ''))
         elif method in ('GET_PARAMETER', 'SET_PARAMETER', 'PAUSE'):
+            words = parse_params(body).get(POINTER)
+            if words and self.hand and self.playing:
+                self.hand.do(words, self.mode[:2], self.capture.now)
             self.send(ok, [seq])             # (a key frame asked for comes within a second anyway)
         elif method == 'TEARDOWN':
             self.send(ok, [seq])
@@ -1315,7 +1608,12 @@ async def project(opt, host, source):
     except OSError:                          # taken: by another projection, say
         server = await asyncio.start_server(on_call, mine, 0)
     port, sid = server.sockets[0].getsockname()[1], os.urandom(16)
-    capture = rtsp = talk = None
+    capture = rtsp = talk = hand = None
+    if display != WINDOWS and not opt.no_mouse:
+        try:
+            hand = Hand(display, source)
+        except OSError as e:
+            log('no mouse from there:', e)
 
     def start_capture(rtp_port, mode, with_sound):
         nonlocal capture
@@ -1331,7 +1629,7 @@ async def project(opt, host, source):
         if not called.done():
             return Bad('the receiver refused' if hung_up.done() else
                        'the receiver did not connect back to %s port %d (a firewall here, or NAT in between?)' % (mine, port))
-        rtsp = SourceRtsp(*called.result(), mine, sound, start_capture)
+        rtsp = SourceRtsp(*called.result(), mine, sound, start_capture, hand)
         talk = asyncio.create_task(rtsp.run())
         await asyncio.wait({talk, over}, return_when=asyncio.FIRST_COMPLETED)
         if talk.done():
@@ -1349,6 +1647,8 @@ async def project(opt, host, source):
             capture.stop.set()
             if capture.is_alive():
                 await loop.run_in_executor(None, capture.join, 5)
+        if hand:
+            hand.close()
         hung_up.cancel()
         for w in [writer] + ([rtsp.w] if rtsp else []):
             w.close()
@@ -1663,9 +1963,10 @@ def main():
     g.add_argument('--device', help='WiFi interface (default: the first that can)')
     g.add_argument('--listen', type=int, default=150, metavar='MS', help='listen this long ... (default 150)')
     g.add_argument('--every', type=int, default=500, metavar='MS', help='... this often (default 500)')
-    g = ap.add_argument_group('start, sources, project')
+    g = ap.add_argument_group('receive, start, sources, project')
     g.add_argument('--display', help='the X display to use (default: $DISPLAY)')
     g.add_argument('--no-sound', action='store_true', help="leave out this desktop's sound")
+    g.add_argument('--no-mouse', action='store_true', help="no control of a Linux sender by the receiver's mouse")
     opt = ap.parse_args()
     if (opt.mode == 'project') != bool(opt.to):
         ap.error('project needs HOST' if not opt.to else 'HOST is for project')
