@@ -548,10 +548,16 @@ class Player(threading.Thread):
 
 # ---- the receiver --------------------------------------------------------------
 
+# A bar with the controls below the picture, not over it: what it would hide is
+# the sender's task bar.
+MPV_BAR = 'osc-visibility=always,osc-layout=bottombar,osc-boxvideo=yes'
+CORNERS = ('+0+0', '-0+0', '+0-0', '-0-0')
+
 # name: (options, full screen, half size, title option)
 PLAYERS = {
     'mpv': (['--no-config', '--profile=low-latency', '--hwdec=vaapi', '--vd-lavc-threads=4',
-             '--demuxer-lavf-format=mpegts', '--force-window=yes', '--no-terminal'], ['--fullscreen'], ['--autofit=50%'], '--title='),
+             '--demuxer-lavf-format=mpegts', '--force-window=yes', '--input-terminal=no', '--msg-level=all=warn'],
+            ['--fullscreen'], ['--script-opts=' + MPV_BAR], '--title='),
     'vlc': (['--quiet', '--no-one-instance', '--play-and-exit', '--no-video-title-show', '--file-caching=200',
              '--demux=ts'], ['--fullscreen'], ['--zoom=0.5'], '--meta-title='),
     'mplayer': (['-really-quiet', '-noconsolecontrols', '-nocache', '-demuxer', 'lavf'], ['-fs'], ['-zoom', '-xy', '0.5'], '-title'),
@@ -566,13 +572,27 @@ def placement(player, s):
             'mplayer': ['-xineramascreen', str(s.index), '-geometry', '%d:%d' % (s.x + 40, s.y + 40)]}[player]
 
 
-def player_command(player, sender, fullscreen=False, half=False, screen=None):
-    """A known player's name, or any command that reads MPEG-TS on stdin."""
+def managed():
+    """Does a window manager run? Without one, windows have no title bar to close them by."""
+    try:
+        out = subprocess.run(['xprop', '-root', '_NET_SUPPORTING_WM_CHECK'], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return out.returncode != 0 or 'window id' in out.stdout
+
+
+def player_command(player, sender, fullscreen=False, screen=None, slot=0, titled=True):
+    """A known player's name, or any command that reads MPEG-TS on stdin.
+    Not full screen means half the width and height, in corner number `slot`."""
     if player not in PLAYERS:
         return shlex.split(player)
     options, fs, small, title = PLAYERS[player]
     title = [title + 'net-mira: ' + sender] if title.endswith('=') else [title, 'net-mira: ' + sender]
-    return [player] + options + (fs if fullscreen else small if half else []) \
+    small = list(small)
+    if player == 'mpv':
+        small[0] += '' if titled else ',osc-windowcontrols=yes'
+        small += ['--geometry=50%x50%' + CORNERS[slot % 4], '--force-media-title=' + sender]
+    return [player] + options + (fs if fullscreen else small) \
         + (placement(player, screen) if screen else []) + title + ['-']
 
 
@@ -580,6 +600,7 @@ class Receiver:
     def __init__(self, opt):
         self.opt = opt
         self.sessions = {}                   # (address, source id) -> (name, end, task)
+        self.slots = {}                      # the same key -> which corner its window has
         self.allow = [ipaddress.ip_network(a, strict=False) for a in opt.allow]
 
     def permitted(self, addr):
@@ -650,8 +671,10 @@ class Receiver:
             hz = screen.hz if screen else 60
             shape = self.opt.size + (0, 0, hz) if self.opt.size else \
                 (screen.w, screen.h, screen.mm_w, screen.mm_h, hz) if screen else FULL_HD
-            player = Player(peer, player_command(self.opt.player, name, alone and not self.opt.window, not alone,
-                                                 screen if several > 1 else None),
+            slot = min(set(range(self.opt.max)) - set(self.slots.values()))
+            self.slots[key] = slot
+            player = Player(peer, player_command(self.opt.player, name, alone and self.opt.fullscreen,
+                                                 screen if several > 1 else None, slot, managed()),
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
                             lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
             rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
@@ -680,6 +703,7 @@ class Receiver:
             if writer:
                 writer.close()
             del self.sessions[key]
+            self.slots.pop(key, None)
         log('%s: ended - %s%s' % (name, why, '; %d packets, %.1f MB, %d lost' % (
             player.packets, player.bytes / 1e6, player.order.lost) if player else ''))
 
@@ -854,7 +878,8 @@ def main():
     ap.add_argument('--allow', action='append', default=[], metavar='CIDR',
                     help='only accept senders from here (repeatable; default: any private address)')
     ap.add_argument('--max', type=int, default=4, metavar='N', help='show at most N senders at once (default 4)')
-    ap.add_argument('--window', action='store_true', help='never start full screen (default: the first sender does)')
+    ap.add_argument('--fullscreen', action='store_true',
+                    help='start the first sender full screen (default: half size, with controls)')
     ap.add_argument('--screen', metavar='NAME', help='xrandr name of the screen to use (default: the largest)')
     ap.add_argument('--size', metavar='WxH', type=size,
                     help='picture size to ask for (default: the size of that screen)')

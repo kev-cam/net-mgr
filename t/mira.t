@@ -96,7 +96,7 @@ eq(m.choose_screen(S).name, 'DP-1', 'the physically largest is used')
 eq(m.choose_screen(m.parse_xrandr(X.replace(' 600mm x 340mm', ''))).name, 'eDP-1', '... or most pixels if one gives no size')
 eq(m.choose_screen(S, 'eDP-1').name, 'eDP-1', '... or the one asked for')
 eq(m.choose_screen(m.parse_xrandr('junk')), None, 'no screen')
-c = m.player_command('vlc', 'x', True, False, S[1])
+c = m.player_command('vlc', 'x', True, S[1])
 ok('--qt-fullscreen-screennumber=1' in c, 'player sent to that screen', c)
 eq(m.rtp_payload(bytes.fromhex('80210007') + bytes(8) + b'abc'), (7, b'abc'), 'plain RTP')
 eq(m.rtp_payload(bytes.fromhex('b1210007') + bytes(8) + bytes(4) + bytes.fromhex('00000001') + bytes(4) + b'abc\0\2'),
@@ -117,6 +117,13 @@ eq([m.is_joining(*a) for a in (('completed', ['n']), ('disconnected', ['n']), ('
 
 eq(m.player_command('vlc', 'a b', True)[-3:], ['--fullscreen', '--meta-title=net-mira: a b', '-'], 'vlc command')
 eq(m.player_command('mplayer', 'x')[-3:], ['-title', 'net-mira: x', '-'], 'mplayer command')
+c = m.player_command('mpv', 'x', slot=1)
+ok('--geometry=50%x50%-0+0' in c and any('osc-visibility=always' in o for o in c) and '--fullscreen' not in c,
+   'mpv starts half size with its controls, the second sender in another corner', c)
+ok(any('windowcontrols=yes' in o for o in m.player_command('mpv', 'x', titled=False))
+   and not any('windowcontrols' in o for o in c), 'close button of its own only without a window manager')
+c = m.player_command('mpv', 'x', True)
+ok('--fullscreen' in c and not any('geometry' in o or 'osc-' in o for o in c), 'or full screen', c)
 eq(m.player_command('my "odd player" -', 'x'), ['my', 'odd player', '-'], 'any other command')
 
 
