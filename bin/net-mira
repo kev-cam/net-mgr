@@ -25,6 +25,7 @@
 
 import argparse
 import asyncio
+import collections
 import ipaddress
 import os
 import queue
@@ -39,6 +40,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 
 MICE_PORT = 7250
 RTSP_PORT = 7236
@@ -124,19 +126,104 @@ def wfd_ie():
 
 # ---- Wi-Fi Display over RTSP ---------------------------------------------------
 
-# Progressive CEA modes up to 1080p60: bit numbers from the WFD table.
-CEA = sum(1 << b for b in (0, 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16))
+# Mode tables: (width, height, frames/s) -> bit number. CEA and VESA are WFD's own;
+# MS is Microsoft's extra table. Interlaced modes are left out.
+CEA = {(640, 480, 60): 0, (720, 480, 60): 1, (720, 576, 50): 3, (1280, 720, 30): 5, (1280, 720, 60): 6,
+       (1920, 1080, 30): 7, (1920, 1080, 60): 8, (1280, 720, 25): 10, (1280, 720, 50): 11, (1920, 1080, 25): 12,
+       (1920, 1080, 50): 13, (1280, 720, 24): 15, (1920, 1080, 24): 16}
+VESA = {(w, h, f): 2 * i + (f == 60) for i, (w, h) in enumerate((
+    (800, 600), (1024, 768), (1152, 864), (1280, 768), (1280, 800), (1360, 768), (1366, 768), (1280, 1024),
+    (1400, 1050), (1440, 900), (1600, 900), (1600, 1200), (1680, 1024), (1680, 1050), (1920, 1200)))
+    for f in (30, 60) if (w, f) != (1920, 60)}
+MS = {(w, h, f): 3 * i + k for i, (w, h) in enumerate((
+    (1920, 1280), (2160, 1440), (2256, 1504), (2736, 1824), (3000, 2000), (3240, 2160), (4500, 3000)))
+    for k, f in enumerate((30, 60, 24))}
+FULL_HD = (1920, 1080, 0, 0, 60)
 
 
-def our_params(name, rtp_port):
+Screen = collections.namedtuple('Screen', 'name w h x y mm_w mm_h index hz')
+
+
+def parse_xrandr(text):
+    """-> every connected screen; index counts the primary one first, as Qt does."""
+    found = re.findall(r'^(\S+) connected (primary )?(\d+)x(\d+)\+(\d+)\+(\d+)(?: .*?(\d+)mm x (\d+)mm)?', text, re.M)
+    found.sort(key=lambda f: not f[1])
+    rates = {}
+    for block in re.split(r'^(?=\S)', text, flags=re.M):
+        rate = re.search(r'\s([\d.]+)\*', block)
+        rates[block.split(' ')[0]] = float(rate[1]) if rate else 60
+    return [Screen(f[0], *(int(v or 0) for v in f[2:]), i, rates.get(f[0], 60)) for i, f in enumerate(found)]
+
+
+def choose_screen(screens, name=None):
+    """The named one, else the physically largest (by pixels if any does not say)."""
+    if name:
+        return next((s for s in screens if s.name == name), None)
+    sized = all(s.mm_w and s.mm_h for s in screens)
+    return max(screens, default=None, key=lambda s: (sized and s.mm_w * s.mm_h, s.w * s.h))
+
+
+def size(text):
+    m = re.fullmatch(r'(\d{3,4})x(\d{3,4})', text)
+    if not m or int(m[1]) < 640 or int(m[2]) < 480:
+        raise argparse.ArgumentTypeError('expected something like 1920x1080')
+    return int(m[1]), int(m[2])
+
+
+def find_screen(name=None):
+    """-> (screen or None, how many there are)"""
+    try:
+        out = subprocess.run(['xrandr', '--current'], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ''
+    screens = parse_xrandr(out)
+    return choose_screen(screens, name), len(screens)
+
+
+def edid(w, h, mm_w, mm_h, fps=60):
+    """What a w x h monitor would say about itself; Windows takes its default mode from it."""
+    mm_w, mm_h = (mm_w, mm_h) if mm_w and mm_h else (w * 254 // 960, h * 254 // 960)
+    vtotal = next(v for v in range(h + 9, 2 * h) if (v - h) * 1e6 / (v * fps) >= 460)     # CVT reduced blanking
+    clock, hb, vb = round((w + 160) * vtotal * fps / 10000), 160, vtotal - h
+    e = bytes.fromhex('00ffffffffffff00') + struct.pack('>H', (14 << 10) | (13 << 5) | 18)                 # NMR
+    e += struct.pack('<HI', zlib.crc32(b'%dx%d' % (w, h)) & 0xffff, zlib.crc32(socket.gethostname().encode()))
+    e += bytes([0, 36, 1, 4, 0xa5, min(mm_w // 10, 255), min(mm_h // 10, 255), 120, 6])
+    e += bytes.fromhex('ee91a3544c99260f5054') + bytes(3) + b'\x01\x01' * 8
+    e += struct.pack('<H', clock) + bytes([w & 255, hb, w >> 8 << 4, h & 255, vb, h >> 8 << 4, 48, 32, 0x35, 0,
+                                           mm_w & 255, mm_h & 255, mm_w >> 8 << 4 | mm_h >> 8, 0, 0, 0x1a])
+    e += b'\0\0\0\xfc\0' + b'net-mira\n    '
+    e += b'\0\0\0\xfd\0' + bytes([24, 75, 15, 255, clock // 1000 + 1, 0, 10]) + b' ' * 6
+    e += b'\0\0\0\x10' + bytes(14) + b'\0'
+    return e + bytes([-sum(e) & 255])
+
+
+def video_params(w, h, mm_w=0, mm_h=0, hz=60):
+    """Offer the screen's own size, and the standard sizes that fit on it. Big pictures
+    cost a lot to decode, so not more of them a second than the screen shows."""
+    rates = [60, 30] if hz > 45 else [30]
+    def bits(table):
+        return sum(1 << b for (mw, mh, _), b in table.items() if mw <= w and mh <= h)
+    best = (w, h, 60) if (w, h, 60) in CEA or (w, h, 60) in VESA else max(
+        (m for m in CEA if m[0] <= w and m[1] <= h), default=(640, 480, 60), key=lambda m: (m[0], m[2]))
+    native = CEA[best] << 3 if best in CEA else VESA[best] << 3 | 1
+    # H.264 level: 4.2 does 1080p60; 4K takes 5.1 at 30 frames a second, 5.2 at 60
+    level = 0x10 if ((w + 15) // 16) * ((h + 15) // 16) <= 8704 else 0x80 if 60 in rates else 0x40
+    table = best[:2] == (w, h)
     return {
-        # native 1080p60; one H.264 codec: constrained high profile, level 4.2
-        'wfd_video_formats':
-            '40 00 02 10 %08x 00000000 00000000 00 0000 0000 00 none none' % CEA,
+        'wfd_video_formats': '%02x 00 02 %02x %08x %08x 00000000 00 0000 0000 00 none none' % (
+            native, level, bits(CEA), bits(VESA)),
+        'microsoft_video_formats': '%012x' % sum(1 << b for m, b in MS.items() if m[:2] == (w, h) and m[2] <= rates[0]),
+        'microsoft_custom_video_formats': 'none' if table else ', '.join('%04X %04X %04X' % (w, h, r) for r in rates),
+        'wfd_display_edid': '0001 ' + edid(w, h, mm_w, mm_h, 60 if table else rates[0]).hex() if w < 4096 and h < 4096 else 'none',
+    }
+
+
+def our_params(name, rtp_port, screen=FULL_HD):
+    return {
+        **video_params(*screen),
         'wfd_audio_codecs': 'AAC 00000001 00',
         'wfd_client_rtp_ports': 'RTP/AVP/UDP;unicast %d 0 mode=play' % rtp_port,
         'wfd_content_protection': 'none',
-        'wfd_display_edid': 'none',
         'wfd_coupled_sink': 'none',
         'wfd_uibc_capability': 'none',
         'wfd_connector_type': '05',
@@ -188,9 +275,10 @@ async def read_rtsp(reader):
 class Rtsp:
     """The receiver's end of one WFD session. Runs until either side ends it."""
 
-    def __init__(self, reader, writer, name, rtp_port, on_play=None):
+    def __init__(self, reader, writer, name, rtp_port, on_play=None, screen=FULL_HD):
         self.r, self.w = reader, writer
         self.name, self.rtp_port, self.on_play = name, rtp_port, on_play
+        self.screen, self.asked_at = screen, None
         self.cseq, self.pending = 0, {}
         self.url = 'rtsp://localhost/wfd1.0/streamid=0'
         self.session = None
@@ -243,14 +331,19 @@ class Rtsp:
             self.send(ok, [seq, ('Public', 'org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER')])
             self.request('OPTIONS', '*', [('Require', 'org.wfa.wfd1.0')])
         elif method == 'GET_PARAMETER':                             # M3; no body = keep-alive
-            self.send(ok, [seq], answer_params(body, our_params(self.name, self.rtp_port)))
+            self.send(ok, [seq], answer_params(body, our_params(self.name, self.rtp_port, self.screen)))
+            if body.strip():
+                self.asked_at = time.monotonic()
         elif method == 'SET_PARAMETER':                             # M4, M5 and later changes
             p = parse_params(body)
             url = p.get('wfd_presentation_url', '').split(' ')[0]
             if url.startswith('rtsp://'):
                 self.url = url
-            if 'wfd_video_formats' in p:
-                log('video format:', p['wfd_video_formats'])
+            if self.asked_at and any('video_formats' in k for k in p):
+                # Windows can take 10-20 s over this the first time it meets a
+                # given set of answers, so they must not change between sessions.
+                log('the sender took %.1f s to choose' % (time.monotonic() - self.asked_at),
+                    '; '.join('%s: %s' % i for i in p.items() if 'video_formats' in i[0]))
             self.send(ok, [seq])
             return self.on_trigger(p.get('wfd_trigger_method', '').upper())
         elif method == 'TEARDOWN':
@@ -337,6 +430,7 @@ class Feed(threading.Thread):
         super().__init__(daemon=True)
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE)
         self.q, self.size, self.limit, self.dropped = queue.SimpleQueue(), 0, limit, 0
+        self.writing = None                  # when the piece now being written arrived
         self.lock = threading.Lock()
         self.start()
 
@@ -346,17 +440,19 @@ class Feed(threading.Thread):
                 self.dropped += 1            # the player has hung; do not eat memory
                 return
             self.size += len(data)
-        self.q.put(data)
+        self.q.put((time.monotonic(), data))
 
     def run(self):
         try:
             while True:
-                data = self.q.get()
-                if data is None:
+                item = self.q.get()
+                if item is None:
                     break
+                self.writing, data = item
                 self.proc.stdin.write(data)
                 if self.q.empty():
                     self.proc.stdin.flush()
+                self.writing = None
                 with self.lock:
                     self.size -= len(data)
         except OSError:
@@ -366,8 +462,14 @@ class Feed(threading.Thread):
         except OSError:
             pass
 
-    def close(self):
+    def behind(self):
+        w = self.writing
+        return time.monotonic() - w if w else 0
+
+    def close(self, now=False):
         self.q.put(None)
+        if now:
+            self.proc.kill()
         try:
             self.proc.wait(1.5)
         except subprocess.TimeoutExpired:
@@ -381,10 +483,10 @@ class Feed(threading.Thread):
 class Player(threading.Thread):
     """RTP from one sender -> the player's stdin. A thread, so the video never waits on RTSP."""
 
-    def __init__(self, sender, command, on_loss, on_close):
+    def __init__(self, sender, command, on_loss, on_close, patience=5):
         super().__init__(daemon=True)
         self.sender, self.on_loss, self.on_close = sender, on_loss, on_close
-        self.command = command
+        self.command, self.patience = command, patience
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
         self.sock.settimeout(0.5)
@@ -402,7 +504,7 @@ class Player(threading.Thread):
         self.order = Reorder()
 
     def run(self):
-        feed, asked, why = None, 0.0, None
+        feed, asked, why, started, settled = None, 0.0, None, 0.0, False
         try:
             while not self.stop.is_set():
                 if feed and feed.proc.poll() is not None:
@@ -415,8 +517,14 @@ class Player(threading.Thread):
                 got = rtp_payload(pkt) if src[0] == self.sender else None
                 if not got:
                     continue
+                if feed and feed.behind() > self.patience * (1 if settled else 2):
+                    log('the player stopped taking video; starting it again')
+                    feed.close(now=True)
+                    feed, settled = None, False
+                    self.on_loss()
                 if feed is None:
-                    feed = Feed(self.command)
+                    feed, started = Feed(self.command), time.monotonic()
+                settled = settled or time.monotonic() - started > 2 * self.patience
                 self.packets += 1
                 self.bytes += len(got[1])
                 lost = self.order.lost
@@ -440,23 +548,32 @@ class Player(threading.Thread):
 
 # ---- the receiver --------------------------------------------------------------
 
-# name: (options, full screen, title option)
+# name: (options, full screen, half size, title option)
 PLAYERS = {
     'mpv': (['--no-config', '--profile=low-latency', '--hwdec=vaapi', '--vd-lavc-threads=4',
-             '--demuxer-lavf-format=mpegts', '--force-window=yes', '--no-terminal'], '--fullscreen', '--title='),
+             '--demuxer-lavf-format=mpegts', '--force-window=yes', '--no-terminal'], ['--fullscreen'], ['--autofit=50%'], '--title='),
     'vlc': (['--quiet', '--no-one-instance', '--play-and-exit', '--no-video-title-show', '--file-caching=200',
-             '--demux=ts'], '--fullscreen', '--meta-title='),
-    'mplayer': (['-really-quiet', '-noconsolecontrols', '-nocache', '-demuxer', 'lavf'], '-fs', '-title'),
+             '--demux=ts'], ['--fullscreen'], ['--zoom=0.5'], '--meta-title='),
+    'mplayer': (['-really-quiet', '-noconsolecontrols', '-nocache', '-demuxer', 'lavf'], ['-fs'], ['-zoom', '-xy', '0.5'], '-title'),
 }
 
 
-def player_command(player, sender, fullscreen=False):
+def placement(player, s):
+    """Options that put the picture on screen s, when there are several. With no
+    window manager VLC opens on the right screen but does not fill it."""
+    return {'mpv': ['--screen-name=' + s.name, '--fs-screen-name=' + s.name],
+            'vlc': ['--qt-fullscreen-screennumber=%d' % s.index],
+            'mplayer': ['-xineramascreen', str(s.index), '-geometry', '%d:%d' % (s.x + 40, s.y + 40)]}[player]
+
+
+def player_command(player, sender, fullscreen=False, half=False, screen=None):
     """A known player's name, or any command that reads MPEG-TS on stdin."""
     if player not in PLAYERS:
         return shlex.split(player)
-    options, fs, title = PLAYERS[player]
+    options, fs, small, title = PLAYERS[player]
     title = [title + 'net-mira: ' + sender] if title.endswith('=') else [title, 'net-mira: ' + sender]
-    return [player] + options + ([fs] if fullscreen else []) + title + ['-']
+    return [player] + options + (fs if fullscreen else small if half else []) \
+        + (placement(player, screen) if screen else []) + title + ['-']
 
 
 class Receiver:
@@ -528,10 +645,17 @@ class Receiver:
         log('%s (%s) is connecting' % (name, peer))
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(peer, port), 10)
-            player = Player(peer, player_command(self.opt.player, name, self.opt.fullscreen),
+            alone = len(self.sessions) == 1
+            screen, several = find_screen(self.opt.screen)
+            hz = screen.hz if screen else 60
+            shape = self.opt.size + (0, 0, hz) if self.opt.size else \
+                (screen.w, screen.h, screen.mm_w, screen.mm_h, hz) if screen else FULL_HD
+            player = Player(peer, player_command(self.opt.player, name, alone and not self.opt.window, not alone,
+                                                 screen if several > 1 else None),
                             lambda: loop.call_soon_threadsafe(rtsp.request_idr),
-                            lambda why: loop.call_soon_threadsafe(end, why))
-            rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name))
+                            lambda why: loop.call_soon_threadsafe(end, why), self.opt.patience)
+            rtsp = Rtsp(reader, writer, self.opt.name, player.port, lambda: log('playing', name),
+                        shape)
             player.start()
             talk = asyncio.create_task(rtsp.run())
             await asyncio.wait({talk, over}, return_when=asyncio.FIRST_COMPLETED)
@@ -657,29 +781,47 @@ class Advertiser:
                              capture_output=True, text=True).stdout
         return lan_addrs(out, self.dev, lambda d: os.path.exists('/sys/class/net/%s/device' % d))
 
+    def probe(self):
+        for a in self.host_addrs:
+            try:
+                socket.create_connection((a, MICE_PORT), 2).close()
+                return 'idle'
+            except OSError:
+                pass
+        return 'off'
+
     def run(self):
-        on, addrs = 'off', None
+        if self.opt.host:
+            self.host_addrs = sorted({i[4][0] for i in socket.getaddrinfo(self.opt.host, None, socket.AF_INET)})
+        on, addrs, told = 'off', None, 0.0
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        log('watching for a receiver on this host (%s)' % self.dev)
+        log('watching for a receiver on %s (%s)' % (self.opt.host or 'this host', self.dev))
         try:
             while True:
-                with open('/proc/net/tcp') as f:
-                    want = receiver_state(f.read())
-                now = self.addrs()
+                if self.opt.host:
+                    want, now = self.probe(), self.host_addrs
+                else:
+                    with open('/proc/net/tcp') as f:
+                        want = receiver_state(f.read())
+                    now = self.addrs()
                 want = want if now else 'off'
-                if want != 'off' and (on == 'off' or now != addrs):
+                # wpa_supplicant forgets all this when WiFi restarts, so say it again
+                # each minute; if the interface has gone, that fails and we stop.
+                stale = time.monotonic() - told > 60
+                if want != 'off' and (on == 'off' or now != addrs or stale):
                     self.set(self.ROOT, self.BUS, 'WFDIEs', self.V('ay', wfd_ie()))
                     # 7-0050F204-1: display / television
                     self.config(self.opt.name[:32], bytes.fromhex('00070050f2040001'),
-                                [vendor_extension(socket.gethostname(), now)])
+                                [vendor_extension(self.opt.host or socket.gethostname(), now)])
                     self.listen(want)
-                    on, addrs = want, now
-                    log('advertising "%s" at %s' % (self.opt.name, ', '.join(now)))
+                    if on == 'off' or now != addrs:
+                        log('advertising "%s" at %s' % (self.opt.name, ', '.join(now)))
+                    on, addrs, told = want, now, time.monotonic()
                 elif want != on:
                     self.listen(want)
                     on = want
                     log('advertising', {'off': 'paused', 'idle': 'normally', 'busy': 'less often'}[want])
-                time.sleep(1)
+                time.sleep(5 if self.opt.host else 1)
         except KeyboardInterrupt:
             pass
         finally:
@@ -693,20 +835,27 @@ class Advertiser:
 def main():
     ap = argparse.ArgumentParser(prog='net-mira', description='Miracast receiver (over the network; see the file header).')
     ap.add_argument('mode', nargs='?', choices=('receive', 'advertise'), default='receive')
-    ap.add_argument('--name', default=socket.gethostname().split('.')[0], help='name shown to senders')
+    ap.add_argument('--name', help='name shown to senders (default: the host name)')
     ap.add_argument('--allow', action='append', default=[], metavar='CIDR',
                     help='only accept senders from here (repeatable; default: any private address)')
     ap.add_argument('--max', type=int, default=4, metavar='N', help='show at most N senders at once (default 4)')
-    ap.add_argument('--fullscreen', action='store_true', help='start full screen (f toggles it; known players only)')
+    ap.add_argument('--window', action='store_true', help='never start full screen (default: the first sender does)')
+    ap.add_argument('--screen', metavar='NAME', help='xrandr name of the screen to use (default: the largest)')
+    ap.add_argument('--size', metavar='WxH', type=size,
+                    help='picture size to ask for (default: the size of that screen)')
     ap.add_argument('-v', '--verbose', action='store_true', help='log every message')
     ap.add_argument('--no-mdns', action='store_true', help='do not announce _display._tcp')
+    ap.add_argument('--patience', type=float, default=5, metavar='SECONDS',
+                    help='restart a player that falls this far behind (default 5)')
     ap.add_argument('--port', type=int, default=MICE_PORT, help=argparse.SUPPRESS)
     ap.add_argument('--player', help='mpv, vlc, mplayer (default: the first one installed), or a command reading MPEG-TS on stdin')
     g = ap.add_argument_group('advertise')
+    g.add_argument('--host', help='announce the receiver on this other machine, which need not have WiFi')
     g.add_argument('--device', help='WiFi interface (default: the first that can)')
     g.add_argument('--listen', type=int, default=150, metavar='MS', help='listen this long ... (default 150)')
     g.add_argument('--every', type=int, default=500, metavar='MS', help='... this often (default 500)')
     opt = ap.parse_args()
+    opt.name = opt.name or (opt.host or socket.gethostname()).split('.')[0]
     global VERBOSE
     VERBOSE = opt.verbose
     if opt.mode == 'advertise':
