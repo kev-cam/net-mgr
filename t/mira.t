@@ -418,6 +418,66 @@ q = send('127.0.0.1')
 said = q.communicate(timeout=10)[1]
 ok(q.returncode == 1 and 'no Miracast receiver answers' in said, 'says so when there is none', said)
 
+# ---- start, stop, status -------------------------------------------------------
+for line, want in (('/usr/bin/python3 /home/pvr/.local/bin/net-mira --player vlc', True), ('net-mira', True),
+                   ('python3 -B bin/net-mira --name TV', True), ('net-mira project tv screen', False),
+                   ('/usr/bin/python3 /usr/local/bin/net-mira advertise --host tv', False),
+                   ('vi bin/net-mira', False), ('net-mira stop', False)):
+    eq(m.is_receiver(line.split()), want, 'a receiver? ' + line)
+eq(m.casts([(1, ['/usr/bin/vlc', '--quiet', '--meta-title', 'net-mira: My PC', '-']), (2, ['mpv', '--title=net-mira: B', '-']),
+            (3, ['vi', 'net-mira: x']), (4, [''])]), ['B', 'My PC'], 'who is casting')
+
+# A systemd in a few lines: the unit's state in a file.
+state = os.path.join(tmp, 'state')
+SYSTEMCTL = """
+[ -e %(s)s ] && a=active || a=inactive
+case "$2" in
+show) [ -e %(s)s.unit ] && { l=loaded; t=no; e=enabled; } || { l=not-found; [ $a = active ] && l=loaded; t=yes; e=; }
+      printf "LoadState=$l\\nActiveState=$a\\nUnitFileState=$e\\nTransient=$t\\nFragmentPath=/u/net-mira.service\\n";;
+start) set -- x x; . %(s)s.run;;
+stop) kill $(cat %(s)s); rm %(s)s;;
+esac""" % {'s': state}
+RUN = """
+while [ "$1" != "%(py)s" ]; do case "$1" in --setenv=*) export "${1#--setenv=}";; esac; shift; done
+echo "$DISPLAY $*" > %(s)s.args
+"$@" >/dev/null 2>&1 & echo $! > %(s)s""" % {'s': state, 'py': sys.executable}
+for name, text in (('systemctl', SYSTEMCTL), ('systemd-run', RUN), ('journalctl', 'echo the journal')):
+    with open(os.path.join(fake, name), 'w') as f:
+        f.write('#!/bin/sh\n%s\n' % text)
+    os.chmod(os.path.join(fake, name), 0o755)
+with open(state + '.run', 'w') as f:
+    f.write('%s %s --no-mdns --port %d >/dev/null 2>&1 & echo $! > %s\n' % (sys.executable, PROG, port, state))
+
+
+def ctl(*args, env=env):
+    r = subprocess.run([sys.executable, '-B', PROG, *args, '--port', str(port)], capture_output=True, text=True,
+                       env=env, timeout=30)
+    return r.returncode, r.stdout + r.stderr
+
+
+eq(ctl('status'), (3, 'net-mira is not running\n'), 'status: not running')
+eq(ctl('stop'), (0, 'net-mira was not running\n'), 'stop: nothing to do')
+code, said = ctl('start', '--no-mdns', '--display', ':9', '--name', 'my tv', '--player', play)
+ok(code == 0 and 'temporary' in said and 'nothing cast now' in said, 'start: a temporary one', said)
+args = open(state + '.args').read()
+ok(args.startswith(':9 ') and '--name my tv' in args and '--display' not in args and ' start' not in args, '... with its options', args)
+code, said = ctl('start')
+ok(code == 1 and 'already running' in said, '... once', said)
+code, said = ctl('stop')
+ok(code == 0 and 'stopped' in said and 'login' not in said, '... and stop', said)
+code, said = ctl('start', '--player', 'no-such-player')
+ok(code == 1 and 'did not start' in said, 'start says when it fails', said)
+os.path.exists(state) and os.remove(state)
+code, said = ctl('start', env={k: v for k, v in env.items() if k != 'DISPLAY'})
+ok(code == 1 and 'no X display' in said, '... or has no display', said)
+open(state + '.unit', 'w').close()
+code, said = ctl('start', '--max', '2')
+ok(code == 1 and '/u/net-mira.service' in said, 'options do not go with an installed service', said)
+code, said = ctl('start')
+ok(code == 0 and 'installed service, starts at login' in said, 'start: the installed one', said)
+code, said = ctl('stop')
+ok(code == 0 and 'next login' in said, '... and stop', said)
+
 p = start('--allow', '10.9.9.0/24')
 snd = Sender(port)
 ok(wait_log('not allowed'), '--allow keeps others out', open(errf).read())

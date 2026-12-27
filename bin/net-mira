@@ -10,6 +10,11 @@
 #                         registers _display._tcp by mDNS, and feeds the picture
 #                         to a player's stdin as a plain MPEG transport stream:
 #                         --player mpv, vlc, mplayer or any command.
+#   net-mira start        the same in the background, as systemd user unit "net-mira":
+#                         the one installed here, else a temporary one with the
+#                         options given, on this display, until stop or logout.
+#   net-mira stop         end the casts and the receiver, however it was started.
+#   net-mira status       is it running, and who is casting? Exit status 3: no.
 #   net-mira advertise    run as root or in group netdev. Answers WiFi Direct probes through
 #                         wpa_supplicant while a receiver on this host is up, and
 #                         less often while something is showing: listening takes
@@ -1350,6 +1355,151 @@ async def project(opt, host, source):
         server.close()
 
 
+# ---- start, stop, status -------------------------------------------------------
+
+def is_receiver(argv):
+    """Is this command line net-mira receiving (not projecting, starting, ...)?"""
+    if argv and re.fullmatch(r'python[\d.]*', os.path.basename(argv[0])):
+        argv = argv[1:]
+        while argv and argv[0].startswith('-'):
+            argv = argv[1:]
+    return bool(argv) and os.path.basename(argv[0]) == 'net-mira' and not \
+        {'advertise', 'sources', 'project', 'start', 'stop', 'status', '-h', '--help'} & set(argv[1:])
+
+
+def my_processes():
+    """-> [(pid, argv)] of this user."""
+    out = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if os.stat('/proc/' + pid).st_uid == os.getuid():
+                with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                    out.append((int(pid), f.read().decode('utf-8', 'replace').rstrip('\0').split('\0')))
+        except OSError:
+            pass                             # just gone
+    return out
+
+
+def casts(processes):
+    """Who is casting, by the titles of the players."""
+    title = re.compile(r'(?:--[\w-]*title=)?net-mira: (.+)')
+    return sorted(m.group(1) for _, argv in processes if os.path.basename(argv[0]) in PLAYERS
+                  for m in map(title.fullmatch, argv) if m)
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(args, 1, '', 'no answer from systemd')
+
+
+def unit():
+    """The user unit net-mira -> its properties; {} without a user systemd."""
+    r = systemctl('show', 'net-mira', '-p', 'LoadState,ActiveState,UnitFileState,Transient,FragmentPath')
+    return dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l) if r.returncode == 0 else {}
+
+
+def answers(port):
+    try:
+        socket.create_connection(('127.0.0.1', port), 1).close()
+        return True
+    except OSError:
+        return False
+
+
+def is_up(u):
+    return u.get('ActiveState') in ('active', 'activating', 'reloading')
+
+
+def is_installed(u):
+    return u.get('LoadState') == 'loaded' and u.get('Transient') != 'yes'
+
+
+def start_server(opt, args):
+    u = unit()
+    if is_up(u) or answers(opt.port):
+        status(opt)
+        return 'start: nothing done, it is already running' + (' (stop it first to change options)' if args else '')
+    if not u:
+        return 'start needs a systemd user session; "net-mira" alone runs in this terminal'
+    if is_installed(u):
+        if args and args[0] != '--port':     # (the tests')
+            return 'the installed service has its own options, in ' + u.get('FragmentPath', 'its unit file')
+        r = systemctl('start', 'net-mira')
+    else:
+        display = opt.display or os.environ.get('DISPLAY')
+        if not display:
+            return 'no X display here; say which, such as --display :0'
+        if not x11('xwininfo', '-root', display=display) and shutil.which('xwininfo'):
+            return 'cannot open X display "%s"' % display
+        keep = {k: os.environ[k] for k in ('PATH', 'XAUTHORITY', 'LANG') if k in os.environ}
+        systemctl('reset-failed', 'net-mira')
+        try:                                 # mixed: net-mira itself ends the players
+            r = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', '--unit=net-mira', '--description=Miracast receiver',
+                                '-p', 'KillMode=mixed', '-p', 'TimeoutStopSec=12']
+                               + ['--setenv=%s=%s' % i for i in dict(keep, DISPLAY=display).items()]
+                               + [sys.executable, os.path.abspath(__file__)] + args,
+                               capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 'systemd-run: %s' % e
+    if r.returncode:
+        return r.stderr.strip() or 'systemd could not start it'
+    end = time.monotonic() + 6
+    while time.monotonic() < end and is_up(unit()):
+        if answers(opt.port):
+            return status(opt)
+        time.sleep(0.2)
+    log_text = subprocess.run(['journalctl', '--user', '-u', 'net-mira', '-n', '4', '--no-pager', '-o', 'cat'],
+                              capture_output=True, text=True).stdout.strip() if shutil.which('journalctl') else ''
+    return 'it did not start: ' + (log_text or 'see journalctl --user -u net-mira')
+
+
+def stop_server(opt):
+    u, done = unit(), False
+    if is_up(u):
+        r = systemctl('stop', 'net-mira')
+        if r.returncode:
+            return r.stderr.strip() or 'systemd could not stop it'
+        done = True
+    pids = [p for p, argv in my_processes() if is_receiver(argv)]
+    for p in pids:                           # started by hand
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.monotonic() + 12
+    while {p for p, argv in my_processes() if is_receiver(argv)} & set(pids):
+        if time.monotonic() > end:
+            return 'it does not stop (process %s)' % ', '.join(map(str, pids))
+        time.sleep(0.1)
+    if not (done or pids):
+        return "it is another user's, or not net-mira" if answers(opt.port) else print('net-mira was not running')
+    print('net-mira stopped' + (' (its service starts again at the next login)'
+                                if is_installed(u) and u.get('UnitFileState') == 'enabled' else ''))
+
+
+def status(opt):
+    """Says how things are. -> 3 if it is not running."""
+    u, processes = unit(), my_processes()
+    pids = [p for p, argv in processes if is_receiver(argv)]
+    installed = is_installed(u)
+    if is_up(u):
+        how = 'installed service' + (', starts at login' if u.get('UnitFileState') == 'enabled' else '') \
+            if installed else 'temporary, until stopped or you log out'
+    elif pids:
+        how = 'started by hand, process %d' % pids[0]
+    elif answers(opt.port):
+        print("port %d is taken: another user's net-mira, or another Miracast receiver" % opt.port)
+        return 3
+    else:
+        print('net-mira is not running' + (' (its service is installed)' if installed else ''))
+        return 3
+    print('net-mira is running (%s)%s' % (how, '' if answers(opt.port) else ' but does not answer on port %d' % opt.port))
+    who = casts(processes)
+    print('casting: ' + ', '.join(who) if who else 'nothing cast now')
+
+
 # ---- the advertiser ------------------------------------------------------------
 
 def receiver_state(tcp_table, port=MICE_PORT):
@@ -1488,7 +1638,8 @@ class Advertiser:
 
 def main():
     ap = argparse.ArgumentParser(prog='net-mira', description='Miracast receiver and sender (over the network; see the file header).')
-    ap.add_argument('mode', nargs='?', choices=('receive', 'advertise', 'sources', 'project'), default='receive')
+    ap.add_argument('mode', nargs='?', default='receive',
+                    choices=('receive', 'start', 'stop', 'status', 'advertise', 'sources', 'project'))
     ap.add_argument('to', nargs='?', metavar='HOST', help='project: the receiver')
     ap.add_argument('source', nargs='?', metavar='ID', default='screen',
                     help='project: what, as "sources" lists it (default: screen)')
@@ -1512,8 +1663,8 @@ def main():
     g.add_argument('--device', help='WiFi interface (default: the first that can)')
     g.add_argument('--listen', type=int, default=150, metavar='MS', help='listen this long ... (default 150)')
     g.add_argument('--every', type=int, default=500, metavar='MS', help='... this often (default 500)')
-    g = ap.add_argument_group('sources, project')
-    g.add_argument('--display', help='the X display to project from (default: $DISPLAY)')
+    g = ap.add_argument_group('start, sources, project')
+    g.add_argument('--display', help='the X display to use (default: $DISPLAY)')
     g.add_argument('--no-sound', action='store_true', help="leave out this desktop's sound")
     opt = ap.parse_args()
     if (opt.mode == 'project') != bool(opt.to):
@@ -1525,6 +1676,18 @@ def main():
     opt.name = opt.name or (opt.host or socket.gethostname()).split('.')[0]
     global VERBOSE
     VERBOSE = opt.verbose
+    if opt.mode in ('start', 'stop', 'status'):
+        if opt.mode == 'start':
+            args = sys.argv[1:]
+            args.remove('start')
+            for i, a in enumerate(args):
+                if a.startswith('--display'):
+                    del args[i:i + (1 if '=' in a else 2)]
+                    break
+            why = start_server(opt, args)
+        else:
+            why = stop_server(opt) if opt.mode == 'stop' else status(opt)
+        raise SystemExit('net-mira: ' + why if isinstance(why, str) else why)
     if opt.mode == 'sources':
         for i in sources(opt.display):
             print('\t'.join(i))
