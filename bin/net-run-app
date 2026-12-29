@@ -1410,14 +1410,35 @@ sub _x11vnc_connect {
     # ::1 first, the forward then hits an unbound [::1]:$rfb_port and is
     # refused — exactly the "works sometimes" flakiness.  127.0.0.1 always
     # lands on x11vnc's IPv4 listener.
+    #
+    # The viewer starts once ssh says the tunnel is up: LocalCommand runs
+    # after login, with the forward already listening.  (Not found out by
+    # connecting to the port: that would be the one client x11vnc -once
+    # serves.)  No time limit of our own, as ssh may be asking for a
+    # password.  -S none: a shared connection's forward would outlive us.
+    my $tun_dir = File::Temp->newdir('net-vnc-XXXXXX', DIR => '/tmp');
+    my $up = "$tun_dir/up";
     my $tun_pid = fork;
     die "fork: $!\n" unless defined $tun_pid;
     if (!$tun_pid) {
-        exec 'ssh', @ssh_extra, '-N',
+        no warnings 'exec';
+        exec 'ssh', '-S', 'none', '-o', 'ExitOnForwardFailure=yes',
+             '-o', 'PermitLocalCommand=yes', '-o', "LocalCommand=touch $up",
+             @ssh_extra, '-N',
              '-L', "$local_port:127.0.0.1:$rfb_port", $login;
-        die "exec ssh: $!\n";
+        print STDERR "exec ssh: $!\n";
+        POSIX::_exit(127);         # not die: $tun_dir is the parent's to remove
     }
-    sleep 1;
+    until (-e $up) {
+        if (waitpid($tun_pid, POSIX::WNOHANG()) == $tun_pid) {
+            my $rc = $? >> 8 || 1;
+            print STDERR "net-vnc --x11vnc: the ssh tunnel to $login did not come up\n";
+            kill 'TERM', $pid;     # the x11vnc left there goes by its -timeout
+            waitpid $pid, 0;
+            exit $rc;
+        }
+        select undef, undef, undef, 0.1;
+    }
 
     # Launch viewer via net-vnc so Cygwin/remmina detection kicks in.
     # remmina's `-c` handoff detaches immediately, so don't tear the tunnel
