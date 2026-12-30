@@ -437,6 +437,8 @@ sub _register_self_interfaces {
     my ($self) = @_;
     my $inv = $self->_collect_self_inventory or return;
     $self->_apply_self_inventory($inv);
+    eval { $self->_repair_own_reservations($inv); 1 }
+        or $self->_log("reservation self-repair failed: $@");
     # Replication only flows master → followers, so a follower's "self" rows
     # would otherwise stay local — invisible to anyone viewing this host's
     # subnets from another node. Forward to the master so it upserts the same
@@ -751,6 +753,162 @@ sub _apply_self_inventory {
     }
     $self->_log("register_self: retired $addr_orphans local stale address row(s) for '$host'")
         if $addr_orphans;
+}
+
+# ---- self-repair of a machine's own DHCP reservation -----------------------
+#
+# A reservation names a network CARD. Replace the machine or its card and the
+# reservation - and so the DNS answer - keeps pointing at the old one for ever,
+# while the machine itself reports its real cards and addresses every five
+# minutes. This compares the two and corrects the reservation.
+#
+# Runs on the master only (the one place reservations are written), for the
+# inventory a machine has just published about itself. It acts only when there
+# is one possible reading:
+#   * the reservation carries this machine's name - its own hostname for a wired
+#     card, its "-air" name for WiFi - and its card is not in the machine;
+#   * that card has not been seen alive for [dhcp] self_repair_after days
+#     (last_observed, which imports and replication do not touch), and nobody
+#     has edited the reservation in that time, so a dock left at the office or
+#     a reservation made ahead of a new card is left alone;
+#   * exactly one card of the machine is up in that subnet with one address
+#     there and has no reservation of its own.
+# Which address it ends up with:
+#   * now on an address from a dynamic pool: the machine is on DHCP and got a
+#     stranger's lease. Keep the reserved address, bind it to the new card; the
+#     machine moves there when it renews.
+#   * now on an address outside the pools: it is set on the machine itself, or
+#     was handed out on purpose. Move the reservation to where the machine is.
+# Anything else is logged (once per distinct finding) and left for a person.
+# [dhcp] self_repair = off disables it.
+sub _repair_own_reservations {
+    my ($self, $inv) = @_;
+    my $db = $self->{db} or return;
+    return unless (($self->{cluster_runtime} || {})->{role} // '') eq 'master';
+    my $cfg = $self->{config}{dhcp} || {};
+    return if ($cfg->{self_repair} // 'on') =~ /\A\s*(?:0|off|no|false)\s*\z/i;
+    my $days = $cfg->{self_repair_after} // 1;
+    $days = 1 unless $days =~ /\A\d+(?:\.\d+)?\z/;
+
+    # The inventory is another machine's JSON: take nothing from it unchecked.
+    my $host = lc($inv->{host} // '');
+    return unless $host =~ /\A[a-z0-9](?:[a-z0-9-]{0,62})\z/;
+    my (%mine, @cards);
+    for my $i (@{ $inv->{ifaces} || [] }) {
+        next unless ref $i eq 'HASH';
+        my $mac = lc($i->{mac} // '');
+        next unless $mac =~ /\A[0-9a-f]{2}(?::[0-9a-f]{2}){5}\z/;
+        $mine{$mac} = 1;
+        next unless $i->{online};
+        next if hex(substr $mac, 0, 2) & 2;      # made up: container, randomised
+        push @cards, { mac => $mac, wifi => (($i->{kind} // '') eq 'wifi' ? 1 : 0),
+                       addrs => [ grep { defined && _dhcp_subnet_of($_) }
+                                  @{ ref $i->{addrs} eq 'ARRAY' ? $i->{addrs} : [] } ] };
+    }
+    return unless @cards;
+
+    (my $base = $host) =~ s/-lx\z//;
+    my %wifi_name = ("$host-air" => 1, "$base-air" => 1);
+    for my $r (@{ $db->get_dhcp_reservations }) {
+        my $name = lc($r->{name} // '');
+        my $wifi = $wifi_name{$name} ? 1 : 0;
+        next unless $wifi || $name eq $host;
+        my $old = lc($r->{mac} // '');
+        next if $mine{$old};
+        my $net = _dhcp_subnet_of($r->{ip}) or next;
+
+        my @fit;
+        for my $c (grep { $_->{wifi} == $wifi } @cards) {
+            push @fit, map { [ $c->{mac}, $_ ] }
+                       grep { _dhcp_subnet_of($_) eq $net } @{ $c->{addrs} };
+        }
+        next unless @fit;            # not on that network now: nothing to compare
+        my $what = "$r->{name} $r->{ip} is reserved for $old, which is not in $host";
+        if (@fit > 1) {
+            $self->_resv_note($r, "$what; it has " . scalar(@fit)
+                . " addresses in $net, so not changed");
+            next;
+        }
+        my ($mac, $ip) = @{ $fit[0] };
+        if (my $has = $db->dhcp_reservation_for_mac($mac)) {
+            $self->_resv_note($r, "$what; its card $mac is already reserved as "
+                . ($has->{name} // '?') . " at $has->{ip}, so not changed");
+            next;
+        }
+        # "-lx" dropped is a guess at the name; the old card must also have
+        # been known as this machine's.
+        if ($wifi && $name ne "$host-air") {
+            my ($known) = $db->dbh->selectrow_array(
+                "SELECT 1 FROM interfaces i JOIN machines m ON m.id = i.machine_id
+                  WHERE i.mac = ? AND m.primary_name = ?", undef, $old, $host);
+            next unless $known;
+        }
+        my $secs = int($days * 86400);
+        my ($seen) = $db->dbh->selectrow_array(
+            "SELECT last_observed FROM interfaces
+              WHERE mac = ? AND last_observed > NOW() - INTERVAL $secs SECOND",
+            undef, $old);
+        my ($edited) = $db->dbh->selectrow_array(
+            "SELECT updated_at FROM dhcp_reservations
+              WHERE ip = ? AND updated_at > NOW() - INTERVAL $secs SECOND",
+            undef, $r->{ip});
+        if ($seen || $edited) {
+            $self->_resv_note($r, "$what; waiting, "
+                . ($seen ? 'that card was seen' : 'the reservation was edited')
+                . " within $days day(s)");
+            next;
+        }
+        my $to = $self->_in_dhcp_pool($ip) ? $r->{ip} : $ip;
+        if ($to ne $r->{ip} and my $at = $db->get_dhcp_reservation($to)) {
+            $self->_resv_note($r, "$what; it is at $to, which is reserved for "
+                . ($at->{name} // $at->{mac}) . ", so not changed");
+            next;
+        }
+
+        my ($gone, $res);
+        my $dbh = $db->dbh;
+        eval {
+            $dbh->begin_work;
+            $gone = $db->delete_dhcp_reservation($r->{ip}) if $to ne $r->{ip};
+            $res = $db->upsert_dhcp_reservation(
+                ip => $to, mac => $mac, name => $r->{name}, subnet_cidr => $net,
+                grp => $r->{grp}, notes => $r->{notes},
+                updated_by => "$host:self-repair");
+            $dbh->commit;
+            1;
+        } or do {
+            my $e = $@ || 'unknown error';
+            eval { $dbh->rollback };
+            $self->_log("reservation self-repair: $what; change failed: $e");
+            next;
+        };
+        $self->_emit_change(table => 'dhcp_reservations', op => 'delete', row => $gone)
+            if $gone;
+        $self->_emit_change(table => 'dhcp_reservations', op => $res->{op}, row => $res->{now});
+        $self->_log("reservation self-repair: $r->{name} was $r->{ip} -> $old, "
+                  . "now $to -> $mac (reported by $host at $ip)");
+        delete $self->{resv_noted}{ $r->{ip} };
+        $self->_broadcast_regen_dnsmasq;
+    }
+}
+
+# Log a reservation finding once, not every five minutes.
+sub _resv_note {
+    my ($self, $r, $msg) = @_;
+    return if ($self->{resv_noted}{ $r->{ip} } // '') eq $msg;
+    $self->{resv_noted}{ $r->{ip} } = $msg;
+    $self->_log("reservation check: $msg");
+}
+
+# Is $ip inside a range some DHCP server hands out by itself?
+sub _in_dhcp_pool {
+    my ($self, $ip) = @_;
+    my $num = sub { my $n = 0; $n = $n * 256 + $_ for split /\./, $_[0]; $n };
+    my $n = $num->($ip);
+    for my $p (@{ $self->{db}->get_dhcp_ranges(_dhcp_subnet_of($ip)) }) {
+        return 1 if $n >= $num->($p->{start_ip}) && $n <= $num->($p->{end_ip});
+    }
+    return 0;
 }
 
 # Forward our inventory to the cluster master so it can write the same rows
@@ -6936,6 +7094,8 @@ sub _obs_publish_self {
     die "publish_self: missing ifaces\n"
         unless ref($inv->{ifaces}) eq 'ARRAY';
     $self->_apply_self_inventory($inv);
+    eval { $self->_repair_own_reservations($inv); 1 }
+        or $self->_log("reservation self-repair failed: $@");
     my $n = scalar @{ $inv->{ifaces} || [] };
     my $who = ($cli->{auth} && $cli->{auth}{key_id})
            // (_peer_is_loopback($cli) ? 'loopback'

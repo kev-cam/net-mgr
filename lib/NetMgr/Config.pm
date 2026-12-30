@@ -110,6 +110,11 @@ my %DEFAULTS = (
     # themselves live in the dhcp_vars DB table — manage with net-var(1).
     dhcp => {
         out_dir => '/etc/net-mgr/dnsmasq.d',
+        # The master corrects a machine's own reservation when the machine
+        # reports that the reserved card is no longer in it. self_repair_after:
+        # days the old card must have been silent, and the row unedited.
+        self_repair       => 'on',
+        self_repair_after => 1,
     },
     # How a node keeps its dnsmasq in sync with the federated DB (net-gen-dnsmasq
     # --from-db / net-push-ap). mode: off (default, ignore) | auto (regenerate
