@@ -1218,15 +1218,16 @@ sub _forward_observe_to_master {
     if ($@) { eval { $cli->bye }; return 0 }
     eval { $cli->auth };
     if ($@) {
-        # Daemon process has no SSH key (running as root, no ~root/.ssh/id_*).
-        # That's fine: the master accepts mesh-member peers by IP. Fall through
-        # and let the OBSERVE go unsigned — the master's per-OBSERVE auth gate
-        # decides whether to admit it.
-        my $err = $@;
-        if ($err !~ /no key_file|no signing key/i) {
-            $self->_log("forward to master: auth failed: $err");
-            eval { $cli->bye };
-            return 0;
+        # The daemon has no SSH key (root without ~root/.ssh/id_*), or one the
+        # master does not know. Either way let the OBSERVE go unsigned: the
+        # master accepts mesh-member peers by IP, and its per-OBSERVE auth gate
+        # decides whether to admit it. (A key it does not know used to end it
+        # here, so a node with one was worse off than a node with none.)
+        (my $err = $@) =~ s/\s+\z//;
+        if ($err !~ /no key_file|no signing key/i
+                && ($self->{forward_auth_err} // '') ne $err) {
+            $self->_log("forward to master: auth failed, going on unsigned: $err");
+            $self->{forward_auth_err} = $err;      # (said once, not every time)
         }
     }
     my $r = eval { $cli->observe(%kv) };
