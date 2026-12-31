@@ -69,7 +69,7 @@ my %SUBSCRIBABLE = map { $_ => 1 } qw(
     bitchat_locations
     wan_services wan_service_candidates wan_service_health
     public_dns_servers sms_contacts sms_services
-    pending_tasks
+    pending_tasks containers
 );
 
 # Tables whose contents are sensitive (credentials etc.); SUBSCRIBE
@@ -549,8 +549,13 @@ sub _collect_self_inventory {
     # and services together - a consumer never has to correlate three
     # separately-timed sources to answer "what is here and how do I attach".
     my @wg = $self->_wg_local_entries;
+    # (an empty list says there are none left; no list, that it is not known)
+    require NetMgr::Containers;
+    my $containers = eval { [ NetMgr::Containers::collect() ] };
+    $self->_log("register_self: containers: $@") if $@;
     return { host => $host, ifaces => \@ifaces,
              ports => $self->_collect_self_ports,
+             ($containers ? (containers => $containers) : ()),
              (@wg ? (wg => \@wg) : ()) };
 }
 
@@ -582,6 +587,8 @@ sub _apply_self_inventory {
     # in Relay::_apply_hostnames never fires on the follower.
     $self->_upsert('hostnames', 'upsert_hostname',
         machine_id => $mid, name => $host, source => 'self');
+    eval { $self->_apply_self_containers($inv); 1 }
+        or $self->_log("register_self: containers of $host failed: $@");
 
     # Self-declared services. Attributed to the host's FIRST non-loopback mac
     # purely because the ports table is keyed that way; the authority for the
@@ -753,6 +760,30 @@ sub _apply_self_inventory {
     }
     $self->_log("register_self: retired $addr_orphans local stale address row(s) for '$host'")
         if $addr_orphans;
+}
+
+# The pod-mail containers in an inventory (NetMgr::Containers): the host's list
+# is the whole truth about the host, so rows it no longer has go. An older
+# publisher sends no list, and its host's rows stay as they are.
+sub _apply_self_containers {
+    my ($self, $inv) = @_;
+    my $list = $inv->{containers};
+    return unless ref $list eq 'ARRAY';
+    require NetMgr::Containers;
+    my $db   = $self->{db};
+    my $host = $inv->{host};
+    my %have;
+    for my $e (@$list) {
+        my $c = NetMgr::Containers::clean_entry($e) or next;
+        last if keys %have >= 200;
+        $have{"$c->{owner} $c->{name}"} = 1;
+        $self->_upsert('containers', 'upsert_container', %$c, host => $host);
+    }
+    for my $r (@{ $db->list_containers($host) }) {
+        next if $have{"$r->{owner} $r->{name}"};
+        my $gone = $db->delete_container($host, $r->{owner}, $r->{name}) or next;
+        $self->_emit_change(table => 'containers', op => 'delete', row => $gone);
+    }
 }
 
 # ---- self-repair of a machine's own DHCP reservation -----------------------

@@ -11,7 +11,7 @@ use Carp qw(croak);
 use DBI;
 use FindBin;
 
-our $SCHEMA_VERSION = 42;
+our $SCHEMA_VERSION = 43;
 
 sub new {
     my ($class, %args) = @_;
@@ -1070,6 +1070,35 @@ CREATE TABLE IF NOT EXISTS sms_services (
     replicated_from VARCHAR(64) NULL,
     KEY idx_sms_services_enabled (enabled),
     KEY idx_sms_services_repl    (replicated_from)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+SQL
+        return;
+    }
+    if ($v == 43) {
+        # containers: the pod-mail containers each machine runs, as it says
+        # itself (NetMgr::Containers), so find-xpra can list a hub's desktop
+        # without a host file on every machine. Keyed by the host's name, as
+        # the inventory is; ssh_addr is where the ssh port is published on
+        # that host, so 127.0.0.1 is the host's own loopback. A pure CREATE
+        # TABLE IF NOT EXISTS, as 42.
+        $self->{dbh}->do(<<'SQL');
+CREATE TABLE IF NOT EXISTS containers (
+    host            VARCHAR(128) NOT NULL,
+    owner           VARCHAR(64)  NOT NULL,
+    name            VARCHAR(64)  NOT NULL,
+    kind            VARCHAR(64)  NOT NULL,
+    hub             VARCHAR(64)  NULL,
+    role            VARCHAR(64)  NULL,
+    image           VARCHAR(255) NULL,
+    state           VARCHAR(16)  NOT NULL DEFAULT 'unknown',
+    ssh_addr        VARCHAR(45)  NULL,
+    ssh_port        INT          NULL,
+    ssh_user        VARCHAR(64)  NULL,
+    display         INT          NULL,
+    url             VARCHAR(255) NULL,
+    last_seen       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    replicated_from VARCHAR(64)  NULL,
+    PRIMARY KEY (host, owner, name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 SQL
         return;
@@ -3394,7 +3423,7 @@ sub query_table {
         chat_authorized_keys
         host_keys dhcp_ranges dhcp_reservations
         mesh_tunnels node_capabilities bitchat_peers bitchat_locations
-        pending_tasks
+        pending_tasks containers
         wan_services wan_service_candidates wan_service_health
         public_dns_servers sms_contacts sms_services
     );
@@ -3894,6 +3923,44 @@ sub list_wan_service_health {
     if (defined $svc) { $sql .= " WHERE service_name = ?"; push @args, $svc }
     $sql .= " ORDER BY service_name, member, target";
     $self->{dbh}->selectall_arrayref($sql, { Slice => {} }, @args)
+}
+
+# ---- containers (schema v43) --------------------------------------------
+
+sub list_containers {
+    my ($self, $host) = @_;
+    return $self->{dbh}->selectall_arrayref(
+        "SELECT * FROM containers" . (defined $host ? " WHERE host = ?" : '')
+        . " ORDER BY host, owner, name", { Slice => {} }, (defined $host ? $host : ())) || [];
+}
+
+# One container, whole: a field not given is cleared. noop when only
+# last_seen moved, so subscribers hear of changes, not of every inventory.
+sub upsert_container {
+    my ($self, %f) = @_;
+    for (qw(host owner name)) { croak "$_ required" unless defined $f{$_} && length $f{$_} }
+    my @key = @f{qw(host owner name)};
+    my @col = qw(kind hub role image state ssh_addr ssh_port ssh_user display url);
+    $f{kind}  //= 'container';
+    $f{state} //= 'unknown';
+    my $get = sub { $self->{dbh}->selectrow_hashref(
+        "SELECT * FROM containers WHERE host = ? AND owner = ? AND name = ?", undef, @key) };
+    my $was = $get->();
+    $self->{dbh}->do(
+        "INSERT INTO containers (host, owner, name, " . join(', ', @col) . ")
+         VALUES (?, ?, ?" . ', ?' x @col . ")
+         ON DUPLICATE KEY UPDATE last_seen = NOW(), "
+        . join(', ', map { "$_ = VALUES($_)" } @col), undef, @key, @f{@col});
+    my $same = $was && !grep { ($was->{$_} // '') ne ($f{$_} // '') } @col;
+    return { op => ($same ? 'noop' : $was ? 'update' : 'insert'), was => $was, now => $get->() };
+}
+
+sub delete_container {
+    my ($self, @key) = @_;
+    my $row = $self->{dbh}->selectrow_hashref(
+        "SELECT * FROM containers WHERE host = ? AND owner = ? AND name = ?", undef, @key) or return undef;
+    $self->{dbh}->do("DELETE FROM containers WHERE host = ? AND owner = ? AND name = ?", undef, @key);
+    return $row;
 }
 
 sub count_wan_services {

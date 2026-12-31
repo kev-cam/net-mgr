@@ -13,6 +13,7 @@ package NetMgr::Relay;
 #   associations  → ap_mac+client_mac natural keys
 #   dhcp_leases   → mac+ip natural keys
 #   aliases       → name PK; machine_id translated
+#   containers    → host+owner+name natural key
 #
 # Loop prevention: applies via direct DB upsert, NOT via the manager's
 # emit_change pipeline. So a replicated row doesn't get re-streamed back
@@ -33,6 +34,7 @@ my @REPLICATED = qw(
     sms_contacts sms_services
     zone_classes wifi_zones interface_zones
     bitchat_locations
+    containers
 );
 
 # ORDER IN @REPLICATED MATTERS for the three zone tables: wifi_zones.zone_class
@@ -591,6 +593,25 @@ sub _delete_mesh_tunnels {
     my ($db, $row) = @_;
     return unless $row->{owner_node} && $row->{kind};
     $db->delete_mesh_tunnel($row->{owner_node}, $row->{kind});
+}
+
+sub _apply_containers {
+    my ($db, $row, $idmap, $repl_from) = @_;
+    return if grep { !defined $row->{$_} || !length $row->{$_} } qw(host owner name);
+    # A machine knows its own containers better than the master does, whose
+    # copy of them may be from before the last change here.
+    require Sys::Hostname;
+    (my $me = Sys::Hostname::hostname()) =~ s/\..*//;
+    return if lc $row->{host} eq lc $me;
+    $db->upsert_container(map { $_ => (length($row->{$_} // '') ? $row->{$_} : undef) }
+        qw(host owner name kind hub role image state ssh_addr ssh_port ssh_user display url));
+    _stamp($db, 'containers', $repl_from, 'host = ? AND owner = ? AND name = ?', @$row{qw(host owner name)});
+}
+
+sub _delete_containers {
+    my ($db, $row) = @_;
+    return if grep { !defined $row->{$_} || !length $row->{$_} } qw(host owner name);
+    $db->delete_container(@$row{qw(host owner name)});
 }
 
 sub _apply_node_capabilities {
